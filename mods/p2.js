@@ -179,7 +179,7 @@ SELECT patient_id, id, at FROM appointments WHERE patient_id <= 5 ORDER BY at DE
       scene: { type: 'plan', caption: 'The ROW_NUMBER version. Try the other two and compare the plans and times.' },
       text: `<p>DISTINCT ON, a nested max() query and ROW_NUMBER all find the latest appointment per patient. The first two queries count; the last is drawn as a plan.</p>`,
       sql: `SELECT count(*) AS distinct_on FROM (SELECT DISTINCT ON (patient_id) patient_id FROM appointments ORDER BY patient_id, at DESC, id DESC) x;
-SELECT count(*) AS nested_max FROM appointments a WHERE at = (SELECT max(at) FROM appointments b WHERE b.patient_id = a.patient_id);
+SELECT count(*) AS nested_max FROM appointments WHERE (patient_id, at) IN (SELECT patient_id, max(at) FROM appointments GROUP BY patient_id);
 SELECT count(*) FROM (SELECT patient_id, row_number() OVER (PARTITION BY patient_id ORDER BY at DESC, id DESC) AS rn FROM appointments) x WHERE rn = 1;`,
       insight: `The nested max() form runs a correlated subquery per row, and returns two rows per patient if two appointments share the latest time. Without an index it is by far the slowest of the three here.` },
     { kind: 'try', title: 'Let an index do the sorting', short: 'Index-assisted',
