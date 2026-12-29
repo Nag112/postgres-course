@@ -141,7 +141,7 @@ UPDATE contacts SET email_norm = 'x';`,
       ['Eventual consistency', 'The derived copy lags the source by seconds or minutes. Fine for search and analytics, if everyone knows it.'],
       ['Reconciliation jobs', 'A periodic check that compares source and copy (EXCEPT both ways, or counts and checksums per key range) and repairs drift.'],
       ['Bidirectional sync', 'Two copies that both accept writes. Needs conflict rules (last writer wins, per-field ownership) and is far harder than one-way sync.'],
-      ['Preventing sync loops', 'A change applied by the sync must not be synced back. Tag the writer (an origin column, application_name, session_replication_role = replica) and skip changes you made yourself.'],
+      ['Preventing sync loops', 'A change applied by the sync must not be synced back. Tag the writer (an origin column or application_name) and skip changes you made yourself. Don\'t use session_replication_role = replica for this: it switches off normal triggers and all foreign key checks.'],
     ], html(table(['Approach', 'Freshness', 'Read cost', 'Write cost'], [['View', 'Always current', 'The full query, every time', 'None'], ['Materialized view', 'As of the last refresh', 'A table scan or index lookup', 'Refresh cost, all at once'], ['Trigger-synced table', 'Current (same transaction)', 'Cheap, indexed for the read', 'Extra work on every write'], ['CDC / async job', 'Seconds to minutes behind', 'Cheap', 'Little on the source']]))),
     { kind: 'try', title: 'A view is just its query', short: 'Views',
       scene: { type: 'plan', caption: 'No "view" node: the planner sees the underlying join and pushes the filter in.' },
@@ -180,28 +180,39 @@ UPDATE patients SET last_name = 'Venkatesan' WHERE id = 1;
 SELECT patient_id, full_name FROM patient_search WHERE full_name LIKE '%venkat%';`,
       insight: `The trigger reads sites too, so renaming a site must also update patient_search: a trigger on sites, or a scheduled job. Every source table of a denormalized row needs a path to keep it current.` },
     { kind: 'try', title: 'Reconcile the copy with the source', short: 'Reconciliation',
-      scene: data(`SELECT 'missing or different in copy' AS problem, count(*) FROM (SELECT p.id, lower(p.first_name || ' ' || p.last_name) FROM patients p EXCEPT SELECT patient_id, full_name FROM patient_search) x UNION ALL SELECT 'extra in copy', count(*) FROM (SELECT patient_id FROM patient_search EXCEPT SELECT id FROM patients) y`, 'Drift between patients and patient_search'),
-      text: `<p>Simulate drift: a write that bypassed the trigger. A reconciliation query finds rows that differ in either direction; a repair upserts them back. Run it on a schedule and alert when it finds anything.</p>`,
+      scene: data(`WITH source AS (SELECT p.id, lower(p.first_name || ' ' || p.last_name), lower(p.email), s.name, s.region, lower(replace(coalesce(p.status, ''), '-', '_')) FROM patients p JOIN sites s ON s.id = p.site_id) SELECT 'missing or different in copy' AS problem, count(*) FROM (SELECT * FROM source EXCEPT SELECT * FROM patient_search) x UNION ALL SELECT 'extra or different in copy', count(*) FROM (SELECT * FROM patient_search EXCEPT SELECT * FROM source) y`, 'Drift between patients and patient_search'),
+      text: `<p>Simulate drift: three writes that bypassed the trigger. One row is different, one is missing from the copy and one is left over in it. Comparing all columns in both directions finds all three; the repair deletes the leftovers and upserts the rest. Run it on a schedule and alert when it finds anything.</p>`,
       sql: `ALTER TABLE patients DISABLE TRIGGER patients_to_search;
 UPDATE patients SET first_name = 'Ravindra' WHERE id = 2;
+DELETE FROM patient_search WHERE patient_id = 3;
+INSERT INTO patient_search (patient_id, full_name) VALUES (999999, 'left over');
 ALTER TABLE patients ENABLE TRIGGER patients_to_search;
-SELECT p.id, lower(p.first_name || ' ' || p.last_name) AS source_value FROM patients p
-EXCEPT SELECT patient_id, full_name FROM patient_search;
-UPDATE patients SET first_name = first_name WHERE id IN (SELECT p.id FROM patients p JOIN patient_search s ON s.patient_id = p.id WHERE s.full_name <> lower(p.first_name || ' ' || p.last_name));`,
-      insight: `The repair touches each drifted source row, which fires the trigger and rewrites the copy. In production, compare in key ranges (id BETWEEN ...) to keep each check cheap.` },
+-- the one definition of what the copy should contain
+CREATE VIEW search_source AS SELECT p.id AS patient_id, lower(p.first_name || ' ' || p.last_name) AS full_name, lower(p.email) AS email_norm, s.name AS site, s.region, lower(replace(coalesce(p.status, ''), '-', '_')) AS status_norm FROM patients p JOIN sites s ON s.id = p.site_id;
+(SELECT 'should be' AS side, * FROM (SELECT * FROM search_source EXCEPT SELECT * FROM patient_search) a)
+UNION ALL (SELECT 'copy has', * FROM (SELECT * FROM patient_search EXCEPT SELECT * FROM search_source) b) ORDER BY patient_id, side;
+BEGIN;
+DELETE FROM patient_search c WHERE NOT EXISTS (SELECT 1 FROM patients p WHERE p.id = c.patient_id);
+INSERT INTO patient_search SELECT * FROM (SELECT * FROM search_source EXCEPT SELECT * FROM patient_search) d
+ON CONFLICT (patient_id) DO UPDATE SET full_name = EXCLUDED.full_name, email_norm = EXCLUDED.email_norm, site = EXCLUDED.site, region = EXCLUDED.region, status_norm = EXCLUDED.status_norm
+RETURNING patient_id, full_name;
+COMMIT;`,
+      insight: `The repair changes only the rows that drifted. In production, compare in key ranges (id BETWEEN ...) to keep each check cheap.` },
     { kind: 'try', title: 'Incremental refresh and sync loops', short: 'Incremental',
       scene: data(`SELECT * FROM sync_state`, 'sync_state: the watermark'),
-      text: `<p>An incremental job processes only rows changed since its watermark, then moves the watermark forward in the same transaction. Tagging rows with the writer that made the change prevents a two-way sync from echoing its own writes back.</p>`,
+      text: `<p>An incremental job processes only rows changed since its watermark, then moves the watermark forward in the same transaction. now() stays the same for a whole transaction, so the read and the new watermark use exactly the same cutoff. Tagging rows with the writer that made the change prevents a two-way sync from echoing its own writes back.</p>`,
       sql: `ALTER TABLE patients ADD COLUMN updated_at timestamptz NOT NULL DEFAULT '2025-01-01 00:00+00', ADD COLUMN updated_by text NOT NULL DEFAULT 'app';
 ALTER TABLE patients ALTER COLUMN updated_at SET DEFAULT now();
 CREATE TABLE sync_state (job text PRIMARY KEY, watermark timestamptz NOT NULL);
 INSERT INTO sync_state VALUES ('to_crm', now() - interval '1 hour');
 UPDATE patients SET status = 'screening', updated_at = now(), updated_by = 'app' WHERE id IN (5, 6);
 UPDATE patients SET status = 'completed', updated_at = now(), updated_by = 'crm_sync' WHERE id = 7;
+BEGIN;
 SELECT id, status, updated_by FROM patients
-WHERE updated_at > (SELECT watermark FROM sync_state WHERE job = 'to_crm') AND updated_by <> 'crm_sync'
+WHERE updated_at > (SELECT watermark FROM sync_state WHERE job = 'to_crm') AND updated_at <= now() AND updated_by <> 'crm_sync'
 ORDER BY updated_at, id;
-UPDATE sync_state SET watermark = now() WHERE job = 'to_crm';`,
+UPDATE sync_state SET watermark = now() WHERE job = 'to_crm';
+COMMIT;`,
       insight: `A timestamp watermark can miss rows committed late with an earlier timestamp. Overlap the window a little and make the sync idempotent, or use CDC from the WAL, which sees commits in order.` },
     check([
       { q: 'A dashboard reads a materialized view that is refreshed every 5 minutes with plain REFRESH. What do users see during the refresh?', o: ['Old data', 'They wait: plain REFRESH holds an ACCESS EXCLUSIVE lock', 'Errors', 'Partial data'], a: 1, why: 'Use CONCURRENTLY (with a unique index) to keep reads flowing.' },
@@ -278,11 +289,11 @@ ALTER TABLE appts ATTACH PARTITION appts_2025_04 FOR VALUES FROM ('2025-04-01 00
 ALTER TABLE appts DETACH PARTITION appts_2025_01;
 SELECT count(*) AS rows_in_detached_january FROM appts_2025_01;
 DROP TABLE appts_2025_01;`,
-      insight: `The CHECK constraint matching the bounds lets ATTACH skip scanning the new table. Here the default partition holds April rows already, so ATTACH must also check it, and in production would fail until those rows are moved: one reason to keep the default partition empty.` },
+      insight: `The CHECK constraint matching the bounds lets ATTACH skip scanning the new table. ATTACH must also check the default partition, and fails if that already holds April rows. Here it is empty, because the data ends in March: one reason to keep a default partition empty.` },
     check([
       { q: 'A partitioned table\'s primary key must…', o: ['Be a UUID', 'Include the partition key columns', 'Be on the default partition', 'Be deferrable'], a: 1, why: 'Uniqueness is enforced within each partition.' },
       { q: 'You keep 13 months of appointments. Cheapest way to remove the oldest month?', o: ['DELETE WHERE at < …', 'Detach (or drop) that month\'s partition', 'VACUUM FULL', 'TRUNCATE the parent'], a: 1, why: 'Dropping a partition removes its files instantly.' },
-      { q: 'A query looks up one patient by id on a table partitioned by month, with no date condition. What happens?', o: ['One partition is scanned', 'Every partition\'s index is searched, which is slower than one unpartitioned index', 'It fails', 'Only the default partition'], a: 1, why: 'Without the partition key in WHERE, nothing can be pruned.' },
+      { q: 'A query looks up one patient by id on a table partitioned by month, with an index on id and no date condition. What happens?', o: ['One partition is scanned', 'Every partition has to be searched, which is slower than one unpartitioned index', 'It fails', 'Only the default partition'], a: 1, why: 'Without the partition key in WHERE, nothing can be pruned.' },
     ]),
     teach('Explain when partitioning a patients or appointments table helps and when it hurts, using pruning, retention and the primary key rule in your answer.'),
   ]
@@ -341,9 +352,9 @@ CREATE FUNCTION dual_write_status() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN NEW.status_norm := lower(replace(coalesce(NEW.status, ''), '-', '_')); RETURN NEW; END $$;
 CREATE TRIGGER patients_dual_write BEFORE INSERT OR UPDATE OF status ON patients FOR EACH ROW EXECUTE FUNCTION dual_write_status();
 CREATE PROCEDURE backfill_status(batch int) LANGUAGE plpgsql AS $$
-DECLARE lo bigint := 0; hi bigint := (SELECT max(id) FROM patients);
+DECLARE lo bigint := (SELECT min(id) - 1 FROM patients); hi bigint := (SELECT max(id) FROM patients);
 BEGIN
-  WHILE lo <= hi LOOP
+  WHILE lo < hi LOOP
     UPDATE patients SET status_norm = lower(replace(coalesce(status, ''), '-', '_')) WHERE id > lo AND id <= lo + batch AND status_norm IS NULL;
     lo := lo + batch;
     COMMIT;
@@ -351,7 +362,7 @@ BEGIN
 END $$;
 CALL backfill_status(1000);
 SELECT status_norm, count(*) FROM patients GROUP BY 1 ORDER BY 2 DESC;`,
-      insight: `Contract comes later and separately: switch readers to status_norm, deploy, watch, reconcile, then drop the trigger and (much later) the old column. Each step can be rolled back until the drop.` },
+      insight: `Contract comes later and separately: switch readers to status_norm, deploy, watch and reconcile. Then switch every writer to the new column. Only when nothing writes the old one any more, drop the trigger and (much later) the old column. Each step can be rolled back until the drop.` },
     { kind: 'try', title: 'Temporal keys and slowly changing history', short: 'Temporal',
       scene: data(`SELECT site_id, name, lower(valid_at)::date AS valid_from, upper(valid_at)::date AS valid_to FROM site_names ORDER BY site_id, valid_at`, 'site_names: a Type 2 history'),
       text: `<p>A Type 2 dimension keeps every version with the range it was valid for. PG 18's temporal primary key (WITHOUT OVERLAPS) guarantees no two versions of one site overlap in time. Then ask what the name was on a past date.</p>`,
@@ -360,7 +371,7 @@ INSERT INTO site_names VALUES (1, 'Pune General', '[2024-01-01, 2025-06-01)'), (
 SELECT name FROM site_names WHERE site_id = 1 AND valid_at @> date '2025-03-15';
 INSERT INTO site_names VALUES (1, 'Overlapping name', '[2025-05-01, 2025-07-01)');`,
       err: true,
-      insight: `On Aurora versions before 18, get the same guarantee with an exclusion constraint: EXCLUDE USING gist (site_id WITH =, valid_at WITH &&), as in Module 5.` },
+      insight: `On Aurora versions before 18, get the same guarantee with an exclusion constraint: EXCLUDE USING gist (site_id WITH =, valid_at WITH &&), as in Module 5. Both forms need the btree_gist extension when a plain column such as site_id is part of the key (CREATE EXTENSION btree_gist); it is already loaded here.` },
     { kind: 'try', title: 'Snapshot versioning with a history table', short: 'History',
       scene: data(`SELECT patient_id, version, status, changed_at FROM patients_history ORDER BY patient_id, version`, 'patients_history'),
       text: `<p>Every update copies the old row into a history table with a version number, so you can audit or restore any earlier state.</p>`,
@@ -376,7 +387,7 @@ UPDATE patients SET status = 'screening' WHERE id = 10;
 UPDATE patients SET status = 'Active-Enrollment' WHERE id = 10;
 SELECT patient_id, version, status FROM patients_history ORDER BY version;` },
     check([
-      { q: 'Which ALTER is instant on a 1-billion-row table in PG 11+?', o: ['ADD COLUMN x uuid DEFAULT gen_random_uuid()', 'ADD COLUMN x boolean NOT NULL DEFAULT false', 'ALTER COLUMN y TYPE bigint', 'ADD COLUMN x serial'], a: 1, why: 'A constant default is stored once in the catalog; the others rewrite the table.' },
+      { q: 'Which ALTER is instant on a 1-billion-row table in PG 11+?', o: ['ADD COLUMN x uuid DEFAULT gen_random_uuid()', 'ADD COLUMN x boolean NOT NULL DEFAULT false', 'ALTER COLUMN y TYPE bigint (y is an int)', 'ADD COLUMN x serial'], a: 1, why: 'A constant default is stored once in the catalog; the others rewrite the table.' },
       { q: 'Correct order for a zero-downtime column rename?', o: ['RENAME COLUMN in one deploy', 'Add new column → dual-write → backfill → switch reads → stop old writes → drop old column', 'Drop old, add new', 'VACUUM FULL first'], a: 1, why: 'Expand and contract keeps old and new code working at every step.' },
       { q: 'Why backfill in committed batches rather than one UPDATE?', o: ['It\'s faster in total', 'Short transactions keep locks, WAL bursts, replica lag and dead-tuple buildup under control, and the job can resume', 'UPDATE can\'t touch all rows', 'Triggers need it'], a: 1, why: 'One giant UPDATE holds everything until the end.' },
     ]),

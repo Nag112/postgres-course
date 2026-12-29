@@ -60,7 +60,7 @@ UNION ALL
 SELECT 'four indexes', median_ms FROM bench($$INSERT INTO w4 SELECT g, g, md5(g::text), md5((g + 1)::text) FROM generate_series(1, 5000) g$$, 5);`,
       insight: `bench(sql, n, reps) is a helper in this page: it takes n timed samples of the SQL and reports the median and tail times. The clock here ticks in whole milliseconds, so for fast queries each sample runs the SQL reps times and divides. Module 26 uses it for p95 and p99.` },
     { kind: 'try', title: 'Five reasons an index is skipped', short: 'Ignored indexes',
-      scene: { type: 'plan', caption: 'The last query: the cast on the column hides the index. Remove ::text and run again.' },
+      scene: { type: 'plan', caption: 'The last query: the expression on the column hides the index. Change it to WHERE email = \'user42@outlook.com\' and run again.' },
       text: `<p>Each query below has an index it could use and doesn't. Read each plan, then fix the last one.</p>`,
       sql: `EXPLAIN (COSTS OFF) SELECT * FROM patients WHERE lower(email) = 'user42@outlook.com';
 EXPLAIN (COSTS OFF) SELECT * FROM patients WHERE status = 'completed';
@@ -105,8 +105,11 @@ ANALYZE;`,
       sql: `CREATE INDEX events_at_btree ON events (at);
 CREATE INDEX events_at_brin ON events USING brin (at);
 SELECT correlation FROM pg_stats WHERE schemaname = current_schema() AND tablename = 'events' AND attname = 'at';
+-- hide the B-tree for one query, so the planner has only BRIN; ROLLBACK brings it back
+BEGIN;
 DROP INDEX events_at_btree;
-SELECT count(*) FROM events WHERE at >= timestamptz '2025-02-01 00:00+00' AND at < timestamptz '2025-02-02 00:00+00';`,
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT count(*) FROM events WHERE at >= timestamptz '2025-02-01 00:00+00' AND at < timestamptz '2025-02-02 00:00+00';
+ROLLBACK;`,
       insight: `BRIN is "lossy": it returns whole block ranges that might match, and the Bitmap Heap Scan rechecks each row (see Rows Removed by Index Recheck). If rows were shuffled, every range would cover all times and BRIN would be useless.` },
     { kind: 'try', title: 'GIN for JSONB, and two operator classes', short: 'GIN and JSONB',
       scene: { type: 'plan', caption: 'A containment query (@>) served by a GIN index.' },
@@ -161,7 +164,7 @@ VACUUM ANALYZE patients;`,
       ['Unique index', 'Enforces uniqueness on its key; with INCLUDE, only the key columns count.'],
       ['Partial unique index', 'Uniqueness only among rows that match, such as one active enrollment per patient (Module 5).'],
       ['ASC and DESC', 'A B-tree can be read forwards and backwards, so DESC matters only for mixed orders like ORDER BY study_id ASC, created_at DESC.'],
-      ['NULLS FIRST / LAST', 'B-trees store NULLs at the end by default (NULLS LAST for ASC). An ORDER BY with a different NULL placement can\'t use the index order.'],
+      ['NULLS FIRST / LAST', 'B-trees store NULLs at the end by default (NULLS LAST for ASC). An index can also be read backwards, so the exact reverse works too: DESC, which means NULLS FIRST. Any other mix, such as DESC NULLS LAST on a default index, needs a sort.'],
       ['B-tree deduplication', 'Since PG 13, equal keys are stored once with a list of TIDs (a posting list), making indexes on repetitive columns much smaller.'],
       ['Skip scan', 'PG 18+: an index on (a, b) can serve WHERE b = 5 by jumping to each distinct value of a, when a has few distinct values. The plan shows Index Searches > 1.'],
       ['Combining indexes', 'Two single-column indexes can be combined with a BitmapAnd or BitmapOr, which is flexible but slower than one well-chosen composite index.'],
@@ -216,7 +219,7 @@ ORDER BY 1, 2;`,
     check([
       { q: 'Index (study_id, created_at). Which query is served best?', o: ['WHERE created_at > now() - interval \'1 day\'', 'WHERE study_id = 3 ORDER BY created_at DESC LIMIT 20', 'WHERE study_id > 3 AND created_at = now()', 'ORDER BY created_at'], a: 1, why: 'Equality on the leading column, then the order of the second column.' },
       { q: 'What does INCLUDE (last_name) change about an index on (site_id)?', o: ['Sort order', 'Leaf entries also store last_name, so queries needing it can be index-only', 'It becomes unique on both', 'Nothing'], a: 1, why: 'INCLUDE columns are payload, not key.' },
-      { q: 'A partial index WHERE status = \'screening\' isn\'t used by WHERE status = $1 in a prepared statement. Why?', o: ['Partial indexes can\'t be used by prepared statements', 'A generic plan can\'t prove $1 = \'screening\'', 'The index is corrupt', 'Statistics'], a: 1, why: 'The planner must prove the index predicate from the query; a parameter hides its value.' },
+      { q: 'A partial index WHERE status = \'screening\' isn\'t used by WHERE status = $1 in a prepared statement that runs with a generic plan. Why?', o: ['Partial indexes can\'t be used by prepared statements', 'A generic plan can\'t prove $1 = \'screening\'', 'The index is corrupt', 'Statistics'], a: 1, why: 'The planner must prove the index predicate from the query; a parameter hides its value.' },
     ]),
     teach('Design indexes for "screening patients of one study, newest first, 20 per page, showing id and last name", explain each column\'s position, and say what you\'d check before adding it in production.'),
   ]
@@ -283,9 +286,10 @@ CREATE INDEX notes_doc ON visit_notes USING gin (doc);
 SELECT id, body, ts_rank(doc, q) AS rank FROM visit_notes, websearch_to_tsquery('english', 'consent forms') q WHERE doc @@ q ORDER BY rank DESC, id LIMIT 5;`,
       insight: `Full-text search is for words in prose. For names, ids and emails, where users type fragments, trigrams fit better.` },
     { kind: 'try', title: 'Why searches need at least 3 characters', short: 'Minimum length',
-      scene: { type: 'plan', caption: 'A 2-character search: almost every row is a candidate.' },
-      text: `<p>"ra" yields only padded trigrams like "  r" and " ra", which match a huge share of names, so the index returns most of the table to recheck. Compare the candidate counts of a 2-character and a 4-character search.</p>`,
+      scene: { type: 'plan', caption: 'A 2-character search: no usable trigram, so every row is checked.' },
+      text: `<p>show_trgm('ra') gives only padded trigrams like "  r" and " ra". They are true only at the start of a word, but <code>%ra%</code> may match in the middle, so the search has no trigram it can use and Postgres reads everything. <code>%ravi%</code> has two (rav and avi), so the index finds a few candidates. Compare the two plans.</p>`,
       sql: `SELECT show_trgm('ra') AS two_chars, show_trgm('ravi') AS four_chars;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT count(*) FROM patients WHERE (first_name || ' ' || last_name) ILIKE '%ravi%';
 SELECT count(*) FROM patients WHERE (first_name || ' ' || last_name) ILIKE '%ra%';`,
       insight: `Make the API reject searches shorter than 3 characters, or fall back to a prefix search on a B-tree for 1 or 2 characters.` },
     check([
@@ -314,7 +318,7 @@ CREATE INDEX patients_unused_idx ON patients (phone);`,
       ['Index bloat', 'Space in an index that holds no live entries: half-empty pages after splits and deletes. VACUUM frees dead entries but rarely merges pages, so indexes stay big until rebuilt.'],
       ['GIN pending list', 'With fastupdate on (the default), new GIN entries go into an unsorted pending list first and are merged into the main index later, in bulk. Inserts are faster; searches must also scan the list.'],
       ['GIN fastupdate', 'Turn it off to keep search speed steady at the cost of slower inserts, or keep it and control gin_pending_list_limit (default 4 MB). gin_clean_pending_list() merges on demand.'],
-      ['Unused indexes', 'pg_stat_user_indexes.idx_scan counts scans since the last stats reset. Zero over weeks (on the primary and every replica) means the index costs writes and buys nothing.'],
+      ['Unused indexes', 'pg_stat_user_indexes.idx_scan counts scans since the last stats reset. Zero over weeks (on the primary and every replica) means the index costs writes and speeds up nothing. Keep unique indexes: they enforce a rule even if no query scans them.'],
       ['Index size monitoring', 'pg_relation_size(index) and pg_indexes_size(table). Watch the ratio of index size to table size over time.'],
       ['HypoPG', 'An extension that creates hypothetical indexes the planner pretends exist, so EXPLAIN shows whether an index would be used before you build it. Not available in this page; available on many self-managed servers. Check whether your Aurora version supports it.'],
       ['Index benchmarking', 'Measure the queries an index is for, before and after, with realistic data and warm cache, and measure the write path too.'],
@@ -349,12 +353,17 @@ SELECT gin_clean_pending_list('prof_gin') AS pages_merged;
 SELECT n_pending_pages, n_pending_tuples FROM gin_metapage_info(get_raw_page('prof_gin', 0));` },
     { kind: 'try', title: 'Which indexes earn their keep', short: 'Unused indexes',
       scene: data(`SELECT s.indexrelname AS index, s.idx_scan, pg_size_pretty(pg_relation_size(s.indexrelid)) AS size, i.indisunique AS unique FROM pg_stat_user_indexes s JOIN pg_index i USING (indexrelid) WHERE s.schemaname = current_schema() AND s.relname = 'patients' ORDER BY s.idx_scan, pg_relation_size(s.indexrelid) DESC`, 'Least used first'),
-      text: `<p>Run a few queries, then list indexes by use. Unused, non-unique indexes are drop candidates. Then measure the read gain of an index against its write cost with bench().</p>`,
+      text: `<p>Run a few queries, then list indexes by use. Unused, non-unique indexes are drop candidates. Then measure with bench() what an index gains on reads, and what three indexes cost when you insert 1,000 rows.</p>`,
       sql: `SELECT count(*) FROM patients WHERE status = 'screening';
 SELECT count(*) FROM patients WHERE email = 'user7@example.org';
 SELECT pg_stat_force_next_flush();
 SELECT 'with index' AS case_, median_ms, p95_ms FROM bench($$SELECT * FROM patients WHERE email = 'user4242@outlook.com'$$, 30, 20);
-SELECT 'without (seq scan)' AS case_, median_ms, p95_ms FROM bench($$SELECT * FROM patients WHERE email || '' = 'user4242@outlook.com'$$, 10, 2);`,
+SELECT 'without (seq scan)' AS case_, median_ms, p95_ms FROM bench($$SELECT * FROM patients WHERE email || '' = 'user4242@outlook.com'$$, 10, 2);
+CREATE TABLE w_plain (LIKE patients);
+CREATE TABLE w_indexed (LIKE patients);
+CREATE INDEX ON w_indexed (email); CREATE INDEX ON w_indexed (status); CREATE INDEX ON w_indexed (created_at);
+SELECT 'insert, no indexes' AS case_, median_ms, p95_ms FROM bench($$INSERT INTO w_plain SELECT * FROM patients WHERE id <= 1000$$, 10);
+SELECT 'insert, 3 indexes' AS case_, median_ms, p95_ms FROM bench($$INSERT INTO w_indexed SELECT * FROM patients WHERE id <= 1000$$, 10);`,
       insight: `Reset counters with pg_stat_reset() only on purpose; idx_scan counts since the last reset (pg_stat_database.stats_reset). And an index unused on the primary may be busy on a read replica: check each node.` },
     check([
       { q: 'CREATE INDEX CONCURRENTLY failed halfway. What is left?', o: ['Nothing', 'An INVALID index that still costs writes; drop it and retry', 'A corrupt table', 'A valid partial index'], a: 1, why: 'Check pg_index.indisvalid.' },

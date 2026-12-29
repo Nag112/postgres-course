@@ -64,7 +64,7 @@ SELECT site_id, array_agg(DISTINCT site_name) AS names FROM visits_flat GROUP BY
 -- normalized: the site facts live in sites, visits keep only the key
 CREATE TABLE visits AS SELECT patient_id, visit_no, site_id FROM visits_flat;
 SELECT v.*, s.name, s.region FROM visits v JOIN sites s ON s.id = v.site_id ORDER BY 1, 2;`,
-      insight: `<b>Denormalizing</b> is that same copy made on purpose, to skip a join on a hot read path. Do it with a plan for keeping copies in step: a trigger, a generated column or a rebuild job (Modules 38 and 39).` },
+      insight: `<b>Denormalizing</b> is that same copy made on purpose, to skip a join on a hot read path. Do it with a plan for keeping copies in step: a trigger or a rebuild job (Modules 38 and 39). A generated column can't do it, because it sees only its own row.` },
     { kind: 'concept', title: 'Row stores, column stores and four databases', short: 'Engines',
       scene: html(table(['', 'PostgreSQL', 'MySQL (InnoDB)', 'DuckDB', 'Azure Synapse (dedicated pool)'], [
         ['Built for', 'OLTP, plus decent analytics', 'OLTP', 'OLAP on one machine', 'OLAP at warehouse scale'],
@@ -120,7 +120,7 @@ ORDER BY name;`,
     { kind: 'try', title: 'Databases, schemas and search_path', short: 'search_path',
       scene: data([[`SELECT nspname AS schema, (SELECT count(*) FROM pg_class c WHERE c.relnamespace = n.oid AND relkind = 'r') AS tables FROM pg_namespace n WHERE nspname NOT LIKE 'pg_toast%' AND nspname NOT LIKE 'pg_temp%' ORDER BY 1`, 'Schemas in this database'], [`SHOW search_path`, 'search_path']]),
       text: `<p>This lesson runs in a schema called <code>m2</code>, and the site puts it first on <code>search_path</code>. So <code>notes</code> means <code>m2.notes</code>.</p>
-<p>Make a second <code>notes</code> in another schema and watch which one an unqualified name finds as you change the path. Listing <code>pg_catalog</code> explicitly at the end of the path changes nothing: it is always searched first unless you name it.</p>`,
+<p>Make a second <code>notes</code> in another schema and watch which one an unqualified name finds as you change the path. <code>pg_catalog</code> is searched first even though the path doesn't show it. If you name it in the path, it is searched at the place where you put it.</p>`,
       sql: `CREATE SCHEMA IF NOT EXISTS archive;
 CREATE TABLE IF NOT EXISTS archive.notes (id int, body text);
 INSERT INTO archive.notes VALUES (1, 'from archive');
@@ -158,10 +158,10 @@ SELECT extname, extversion FROM pg_extension ORDER BY 1;`,
     topics([
       ['integer, bigint, numeric, floating point', 'smallint is 2 bytes, integer 4, bigint 8. numeric is exact decimal of variable length and slow to compute. real and double precision are binary floating point: fast but inexact, so never use them for money.'],
       ['UUID vs bigint keys', 'A UUID is 16 bytes, a bigint 8. Random UUIDs (version 4) land all over the index, so inserts touch many pages. Time-ordered UUIDs (version 7, uuidv7() in PG 18+) append like a sequence while staying globally unique.'],
-      ['VARCHAR vs TEXT vs CHAR', 'text and varchar are stored the same way; varchar(n) only adds a length check. char(n) pads with spaces to n and trims them in comparisons, which surprises people. Prefer text with a CHECK if you need a limit.'],
+      ['VARCHAR vs TEXT vs CHAR', 'text and varchar are stored the same way; varchar(n) only adds a length check. char(n) pads with spaces to n. Comparisons with = ignore them, but LIKE and regular expressions don\'t, which surprises people. Prefer text with a CHECK if you need a limit.'],
       ['Boolean and ENUM', 'boolean is 1 byte. An enum is 4 bytes, sorts in the order the labels were declared, and adding a label is cheap but removing one is not supported.'],
       ['JSON vs JSONB', 'json stores the text exactly as given (spaces, key order, duplicate keys). jsonb parses it into a binary form: keys sorted, duplicates removed, fast to search, and indexable with GIN.'],
-      ['Arrays', 'Any type can be an array: text[], int[]. Good for small lists you read whole. Search inside them with = ANY() or @>, which a GIN index can serve.'],
+      ['Arrays', 'Any type can be an array: text[], int[]. Good for small lists you read whole. Search inside them with = ANY() or @>. A GIN index can serve @>, but not = ANY().'],
       ['date, timestamp, timestamptz', 'date is 4 bytes, timestamp and timestamptz 8. timestamptz stores an instant in UTC and shows it in your session\'s TimeZone. timestamp stores a wall-clock time with no zone at all.'],
       ['Time zone conversions', 'AT TIME ZONE converts both ways: timestamptz AT TIME ZONE \'Asia/Kolkata\' gives that local wall time; timestamp AT TIME ZONE \'Asia/Kolkata\' says "this wall time was in Kolkata" and gives the instant.'],
       ['Range and multirange types', 'int4range, numrange, tstzrange, daterange hold a span with inclusive [ or exclusive ( bounds. Multiranges (PG 14+) hold several spans. Operators like && (overlaps) and @> (contains) work with GiST indexes.'],
@@ -194,7 +194,7 @@ SELECT 'v7' AS kind, id FROM k_v7 LIMIT 2;`,
       insight: `A random UUID also hurts the cache: recent inserts are spread over the whole index, so the "hot" part of the index is all of it.` },
     { kind: 'try', title: 'Text types, enums and booleans', short: 'Text and enums',
       scene: data(`SELECT 'ab '::char(5) = 'ab'::char(5) AS char_trims, length('ab'::char(5)) AS char_len, octet_length('ab'::char(5)) AS char_bytes, 'ab '::varchar = 'ab' AS varchar_trims`, 'char(n) pads, and hides it'),
-      text: `<p>text and varchar are the same on disk. char(n) pads to n with spaces and ignores trailing spaces when comparing, which is rarely what anyone wants.</p>
+      text: `<p>text and varchar are the same on disk. char(n) pads to n with spaces and ignores trailing spaces when comparing with = (but not in LIKE or regular expressions), which is rarely what anyone wants.</p>
 <p>An enum sorts in the order you declared its labels, not alphabetically.</p>`,
       sql: `CREATE TYPE visit_status AS ENUM ('scheduled', 'checked_in', 'completed', 'cancelled');
 CREATE TABLE visits (id int, status visit_status, done boolean);
@@ -262,7 +262,7 @@ WHERE castsource = 'int'::regtype AND casttarget IN ('bigint'::regtype, 'numeric
   setup: trial({ patients: 2000 }),
   steps: [
     topics([
-      ['SELECT, INSERT, UPDATE, DELETE', 'Read rows, add rows, change rows, remove rows. In Postgres all four can end with RETURNING to hand back the rows they touched.'],
+      ['SELECT, INSERT, UPDATE, DELETE', 'Read rows, add rows, change rows, remove rows. In Postgres the three that write (INSERT, UPDATE, DELETE) can end with RETURNING to hand back the rows they touched.'],
       ['TRUNCATE vs DELETE', 'DELETE marks each row dead one by one, fires row triggers and leaves dead rows for VACUUM. TRUNCATE swaps in a new empty file at once, takes an ACCESS EXCLUSIVE lock and does not fire DELETE triggers.'],
       ['WHERE, GROUP BY, HAVING', 'WHERE filters rows before grouping. GROUP BY folds rows into groups. HAVING filters whole groups after aggregation.'],
       ['ORDER BY, LIMIT, OFFSET', 'Without ORDER BY, row order is whatever the plan produces and can change. OFFSET n still reads and throws away n rows, so deep pages get slow (Module 11 shows keyset pagination).'],
@@ -310,7 +310,7 @@ LIMIT 5;
 SELECT id, upper(last_name) AS ln FROM patients ORDER BY ln LIMIT 3;
 SELECT id, upper(last_name) AS ln FROM patients WHERE ln = 'RAO';`,
       err: true,
-      insight: `Rule of thumb: filter rows in WHERE, filter groups in HAVING. A condition in HAVING that doesn't use an aggregate works, but it filters later than it could.` },
+      insight: `Rule of thumb: filter rows in WHERE, filter groups in HAVING. A condition in HAVING without an aggregate works only on grouped columns, and it filters later than it could.` },
     { kind: 'try', title: 'NULL, three-valued logic and IS DISTINCT FROM', short: 'NULL',
       scene: data(`SELECT a, b, a = b AS "a = b", a <> b AS "a <> b", a IS DISTINCT FROM b AS "a IS DISTINCT FROM b" FROM (VALUES (1, 1), (1, 2), (1, NULL), (NULL::int, NULL::int)) v(a, b)`, 'Comparisons with NULL'),
       text: `<p>The table on the left is the whole story: anything compared with NULL is NULL (unknown), and WHERE drops unknown. Count how many patients have no status in three ways and see which one lies.</p>`,
@@ -397,12 +397,16 @@ INSERT INTO enrollments VALUES (1, 4, true);`,
     { kind: 'try', title: 'Foreign keys need an index on the child side', short: 'FK indexes',
       scene: { type: 'plan', sql: `SELECT 1 FROM patients WHERE site_id = 7`, caption: 'The check Postgres runs on patients when a site is deleted. With no index on site_id it is a Seq Scan.' },
       text: `<p>Deleting a site makes Postgres check that no patient still points at it. That check is a query on <code>patients.site_id</code>, and Postgres never creates that index for you.</p>
-<p>Before you run this step, the plan on the left is a sequential scan. Run it: the first query lists every foreign key with no index on its column, and the second adds one. The plan turns into an index scan.</p>`,
+<p>Before you run this step, the plan on the left is a sequential scan. Run it: the first query lists every foreign key with no index that starts with its columns, and the second adds one. The plan turns into an index scan.</p>`,
       sql: `-- foreign keys with no index on the referencing column
-SELECT c.conrelid::regclass AS child, a.attname AS fk_column
-FROM pg_constraint c JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1]
+SELECT c.conrelid::regclass AS child,
+       (SELECT string_agg(a.attname, ', ' ORDER BY k.pos) FROM unnest(c.conkey) WITH ORDINALITY AS k(attnum, pos)
+        JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum) AS fk_columns
+FROM pg_constraint c
 WHERE c.contype = 'f' AND c.connamespace = current_schema()::regnamespace
-  AND NOT EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.conrelid AND i.indkey[0] = c.conkey[1]);
+  AND NOT EXISTS (SELECT 1 FROM pg_index i          -- a valid, full index that starts with these columns
+    WHERE i.indrelid = c.conrelid AND i.indisvalid AND i.indpred IS NULL AND i.indnkeyatts >= cardinality(c.conkey)
+      AND (i.indkey::int2[])[0:cardinality(c.conkey) - 1] @> c.conkey);
 CREATE INDEX patients_site_id_idx ON patients (site_id);`,
       insight: `The same missing index also makes joins from parent to child slow and makes ON DELETE CASCADE take far longer than it needs to.` },
     { kind: 'try', title: 'CHECK, NOT NULL and cascades', short: 'CHECK and CASCADE',
@@ -418,13 +422,13 @@ INSERT INTO notes VALUES (4, 1998, '');`,
       insight: `CASCADE is convenient and dangerous: one DELETE on a parent can remove millions of child rows. RESTRICT (or the default NO ACTION) makes the application delete children on purpose.` },
     { kind: 'try', title: 'Exclusion constraints: no double booking', short: 'Exclusion',
       scene: data(`SELECT room, during::text FROM bookings ORDER BY room, lower(during)`, 'bookings'),
-      text: `<p>A UNIQUE constraint can't say "no two bookings of the same room overlap". An exclusion constraint can: equal room (=) and overlapping time range (&amp;&amp;) may not both be true for two rows.</p>`,
+      text: `<p>A plain UNIQUE constraint can't say "no two bookings of the same room overlap". An exclusion constraint can: equal room (=) and overlapping time range (&amp;&amp;) may not both be true for two rows.</p>`,
       sql: `CREATE TABLE bookings (room int, during tstzrange, EXCLUDE USING gist (room WITH =, during WITH &&));
 INSERT INTO bookings VALUES (1, '[2026-01-05 09:00+00, 2026-01-05 10:00+00)'), (1, '[2026-01-05 10:00+00, 2026-01-05 11:00+00)'), (2, '[2026-01-05 09:30+00, 2026-01-05 10:30+00)');
 SELECT count(*) AS booked FROM bookings;
 INSERT INTO bookings VALUES (1, '[2026-01-05 09:30+00, 2026-01-05 09:45+00)');`,
       err: true,
-      insight: `The 10:00 booking right after 9:00 to 10:00 is fine because the upper bound is exclusive: [9:00, 10:00) ends just before 10:00. room WITH = needs the btree_gist extension, which this page has loaded.` },
+      insight: `The 10:00 booking right after 9:00 to 10:00 is fine because the upper bound is exclusive: [9:00, 10:00) ends just before 10:00. room WITH = needs the btree_gist extension, which this page has loaded. PostgreSQL 18 also has a shorter form: UNIQUE (room, during WITHOUT OVERLAPS).` },
     { kind: 'try', title: 'DEFERRABLE, and NOT VALID then VALIDATE', short: 'Deferrable',
       scene: data(`SELECT conname, condeferrable, condeferred, convalidated FROM pg_constraint WHERE conrelid IN ('slots'::regclass, 'patients'::regclass) AND contype IN ('u', 'c') ORDER BY 1`, 'Constraint flags'),
       text: `<p>Swapping two positions in a unique column fails mid-swap with a normal constraint. Deferred to COMMIT, the swap works. Then add a CHECK to a big table the safe way: NOT VALID first, VALIDATE later.</p>`,
@@ -439,10 +443,10 @@ ALTER TABLE patients ADD CONSTRAINT status_known CHECK (status IS NOT NULL) NOT 
 SELECT count(*) AS old_rows_breaking_it FROM patients WHERE status IS NULL;
 UPDATE patients SET status = 'unknown' WHERE status IS NULL;
 ALTER TABLE patients VALIDATE CONSTRAINT status_known;`,
-      insight: `NOT VALID takes a brief lock and enforces the rule for new writes immediately. VALIDATE scans the table under a SHARE UPDATE EXCLUSIVE lock, which lets reads and writes carry on. That's the zero-downtime way to add a constraint (Module 41).` },
+      insight: `NOT VALID takes a short ACCESS EXCLUSIVE lock and enforces the rule for new writes immediately. VALIDATE scans the table under a SHARE UPDATE EXCLUSIVE lock, which lets reads and writes carry on. Commit the first before you run the second, or the strong lock stays for the whole scan. Set a lock_timeout too: waiting for even a short lock blocks everyone behind it (Module 41).` },
     check([
       { q: 'UNIQUE (study_id, external_id) exists. Can two rows (5, NULL) both be inserted?', o: ['No', 'Yes, unless the constraint is NULLS NOT DISTINCT', 'Only in a transaction', 'Only if study 5 exists'], a: 1, why: 'By default NULLs are distinct from each other, so the pair never clashes.' },
-      { q: 'You need "only one active enrollment per patient". What do you use?', o: ['UNIQUE (patient_id, active)', 'A partial unique index on (patient_id) WHERE active', 'A CHECK constraint', 'A trigger only'], a: 1, why: 'UNIQUE (patient_id, active) would also forbid two inactive rows. The partial index limits uniqueness to active rows.' },
+      { q: 'A patient may have many inactive enrollments, but only one active one. What do you use?', o: ['UNIQUE (patient_id, active)', 'A partial unique index on (patient_id) WHERE active', 'A CHECK constraint', 'A trigger only'], a: 1, why: 'UNIQUE (patient_id, active) would also forbid two inactive rows. The partial index limits uniqueness to active rows.' },
       { q: 'Deleting one row from sites takes 2 seconds. What is the most likely cause?', o: ['sites has no primary key', 'patients.site_id has no index, so the foreign key check scans patients', 'TOAST', 'The WAL is full'], a: 1, why: 'Postgres indexes the referenced side automatically, never the referencing side.' },
     ]),
     teach('Explain how you would make "no duplicate patients per study, even when the partner id is missing" a rule the database enforces, and how the same constraint makes INSERT ... ON CONFLICT reliable.'),

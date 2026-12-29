@@ -68,10 +68,10 @@ SELECT count(*) AS full_key_rows FROM partner_feed f JOIN ours o ON o.study_id =
       text: `<p>"Patients with at least one baseline visit" is a semi join. "Patients with no appointments at all" is an anti join. The planner has dedicated nodes for both, so they never multiply rows.</p>`,
       sql: `SELECT count(*) AS with_baseline FROM patients p
 WHERE EXISTS (SELECT 1 FROM appointments ap WHERE ap.patient_id = p.id AND ap.kind = 'baseline');
-SELECT count(*) AS left_join_way FROM patients p LEFT JOIN appointments ap ON ap.patient_id = p.id WHERE ap.id IS NULL;
+SELECT count(*) AS left_join_way FROM patients p LEFT JOIN appointments ap ON ap.patient_id = p.id WHERE ap.patient_id IS NULL;
 SELECT count(*) AS no_appointments FROM patients p
 WHERE NOT EXISTS (SELECT 1 FROM appointments ap WHERE ap.patient_id = p.id);`,
-      insight: `Look for <b>Hash Semi Join</b> or <b>Hash Anti Join</b> in the plan. The LEFT JOIN ... IS NULL form is also planned as an anti join, so the two forms usually cost the same.` },
+      insight: `Look for <b>Hash Semi Join</b> or <b>Hash Anti Join</b> in the plan. The LEFT JOIN ... IS NULL form is also planned as an anti join when it tests the join column, as here. Test another column, such as ap.id, and PostgreSQL 18 joins everything first and filters afterwards. NOT EXISTS doesn't have that trap.` },
     check([
       { q: 'patients LEFT JOIN appointments ... WHERE appointments.kind = \'baseline\'. What happens to patients with no appointments?', o: ['They appear with NULLs', 'They disappear, because NULL = \'baseline\' is not true', 'They appear twice', 'The query fails'], a: 1, why: 'A WHERE test on a right-side column removes the NULL-extended rows. Move the test into ON to keep them.' },
       { q: 'A query joins orders to order_items and sums orders.shipping_fee. The total is 3× too high. Why?', o: ['Rounding', 'Each order appears once per item, so its fee is added once per item', 'Hash join bug', 'NULLs'], a: 1, why: 'One-to-many joins repeat the "one" side. Sum the fee before joining, or from orders alone.' },
@@ -110,7 +110,7 @@ WHERE NOT EXISTS (SELECT 1 FROM appointments ap WHERE ap.patient_id = p.id);`,
       text: `<p>A correlated scalar subquery in the SELECT list runs for each outer row. With an index on appointments.patient_id each run is cheap, so it is fine for 500 rows. For 500,000 rows it would be 500,000 index lookups.</p>`,
       sql: `SELECT p.id, (SELECT max(ap.at) FROM appointments ap WHERE ap.patient_id = p.id) AS last_appt
 FROM patients p WHERE p.site_id = 3 ORDER BY p.id;`,
-      insight: `Rewrite the same thing as a join plus GROUP BY, or LEFT JOIN LATERAL (Module 10), when the outer side is large. Then the planner can pick a hash join.` },
+      insight: `When the outer side is large, join to a grouped subquery instead (SELECT patient_id, max(at) ... GROUP BY patient_id). Then the planner can pick a hash join. LEFT JOIN LATERAL (Module 10) with an aggregate still runs once per row.` },
     { kind: 'try', title: 'IN and EXISTS become the same semi join', short: 'Flattening',
       scene: { type: 'plan', caption: 'The IN version. Change it to the EXISTS version and run again: same plan.' },
       text: `<p>Postgres flattens both into a semi join. You won't see a SubPlan at all: the subquery became part of the join tree.</p>`,
@@ -134,7 +134,7 @@ WHERE site_id = 7;`,
       insight: `Pushdown stops at things that would change the answer if filtered early, such as LIMIT, window functions over other columns, or volatile functions. Then the inner query runs in full.` },
     check([
       { q: 'blocked(patient_id) holds 1, 2 and NULL. How many rows does WHERE id NOT IN (SELECT patient_id FROM blocked) return from 20,000 patients?', o: ['19,998', '0', '20,000', '1'], a: 1, why: 'id <> NULL is unknown for every row, so NOT IN is never true.' },
-      { q: 'A plan shows "SubPlan 1" under a Seq Scan with loops=500000. What is happening?', o: ['An InitPlan ran once', 'A correlated subquery runs once per outer row', 'A hash join', 'Parallel query'], a: 1, why: 'SubPlan is evaluated per outer row. Consider a join or LATERAL with a supporting index.' },
+      { q: 'A Seq Scan returns 500,000 rows. Under it, "SubPlan 1" shows loops=500000, and its index condition uses a column of the outer row. What is happening?', o: ['An InitPlan ran once', 'A correlated subquery runs once per outer row', 'A hash join', 'Parallel query'], a: 1, why: 'SubPlan is evaluated per outer row. Consider a join or LATERAL with a supporting index.' },
       { q: 'IN (subquery) vs EXISTS (subquery) for a positive test in Postgres:', o: ['IN is always slower', 'Both are normally flattened into the same semi join', 'EXISTS cannot use indexes', 'IN runs per row'], a: 1, why: 'The planner turns both into a semi join, so the plans match.' },
     ]),
     teach('Teach the difference between an InitPlan, a SubPlan and a semi join using one example query for each, and say which one you\'d worry about on a 10-million-row table.'),
@@ -181,7 +181,7 @@ SELECT patient_id, id, at FROM appointments WHERE patient_id <= 5 ORDER BY at DE
       sql: `SELECT count(*) AS distinct_on FROM (SELECT DISTINCT ON (patient_id) patient_id FROM appointments ORDER BY patient_id, at DESC, id DESC) x;
 SELECT count(*) AS nested_max FROM appointments WHERE (patient_id, at) IN (SELECT patient_id, max(at) FROM appointments GROUP BY patient_id);
 SELECT count(*) FROM (SELECT patient_id, row_number() OVER (PARTITION BY patient_id ORDER BY at DESC, id DESC) AS rn FROM appointments) x WHERE rn = 1;`,
-      insight: `The nested max() form runs a correlated subquery per row, and returns two rows per patient if two appointments share the latest time. Without an index it is by far the slowest of the three here.` },
+      insight: `The nested max() form is not correlated: Postgres groups the table once and joins the result back. It returns two rows for a patient whose two latest appointments share the same time, so its count can be higher than the other two.` },
     { kind: 'try', title: 'Let an index do the sorting', short: 'Index-assisted',
       scene: { type: 'plan', caption: 'An index in DISTINCT ON order: no Sort node, just Index Scan and Unique.' },
       text: `<p>An index on (patient_id, at DESC, id DESC) stores rows in exactly the order DISTINCT ON needs. The plan reads it in order and keeps the first row of each patient.</p>`,
@@ -230,10 +230,14 @@ INSERT INTO daily SELECT s, date '2026-01-01' + d, (s * 7 + d * 3) % 11 FROM gen
     { kind: 'try', title: 'LAG, LEAD and changes over time', short: 'LAG and LEAD',
       scene: data(`SELECT day, enrolled, lag(enrolled) OVER w AS yesterday, enrolled - lag(enrolled) OVER w AS change, lead(enrolled) OVER w AS tomorrow FROM daily WHERE site_id = 2 WINDOW w AS (ORDER BY day) ORDER BY day`, 'Site 2: each day next to the one before and after'),
       text: `<p>LAG looks back, LEAD looks ahead, both within the partition and in ORDER BY order. The first row has no yesterday, so it gets NULL (or a default: lag(x, 1, 0)).</p>
-<p>Next, find patients' appointment kind changes: rows where kind differs from the previous appointment's kind.</p>`,
-      sql: `SELECT patient_id, at, kind, prev_kind FROM (
-  SELECT patient_id, at, kind, lag(kind) OVER (PARTITION BY patient_id ORDER BY at) AS prev_kind FROM appointments
-) x WHERE prev_kind IS DISTINCT FROM kind AND patient_id <= 3 ORDER BY patient_id, at;` },
+<p>Next, find the real changes in a small status log: rows where the status differs from the patient's row before it. A patient's first row has nothing before it, so <code>rn &gt; 1</code> leaves it out.</p>`,
+      sql: `WITH status_log (patient_id, day, status) AS (VALUES
+  (1, date '2026-01-05', 'screening'), (1, date '2026-01-12', 'screening'), (1, date '2026-02-02', 'active'),
+  (2, date '2026-01-07', 'screening'), (2, date '2026-01-21', NULL), (2, date '2026-02-04', 'withdrawn'))
+SELECT patient_id, day, prev_status, status FROM (
+  SELECT *, lag(status) OVER w AS prev_status, row_number() OVER w AS rn
+  FROM status_log WINDOW w AS (PARTITION BY patient_id ORDER BY day)
+) x WHERE rn > 1 AND prev_status IS DISTINCT FROM status ORDER BY patient_id, day;` },
     { kind: 'try', title: 'Running totals, moving averages and frames', short: 'Frames',
       scene: data(`SELECT day, enrolled, sum(enrolled) OVER (ORDER BY day) AS running_total, round(avg(enrolled) OVER (ORDER BY day ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), 2) AS avg_3_rows FROM daily WHERE site_id = 3 ORDER BY day`, 'Site 3: running total and 3-day moving average'),
       text: `<p>The difference between ROWS and RANGE only shows when ORDER BY values tie. Sort by enrolled, which has ties, and compare.</p>`,
@@ -246,14 +250,16 @@ FROM daily WHERE site_id = 1 ORDER BY enrolled;`,
     { kind: 'try', title: 'The LAST_VALUE surprise', short: 'LAST_VALUE',
       scene: data(`SELECT day, enrolled, first_value(enrolled) OVER w AS first, last_value(enrolled) OVER w AS last_default, last_value(enrolled) OVER (w ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS last_whole FROM daily WHERE site_id = 1 WINDOW w AS (ORDER BY day) ORDER BY day`, 'last_value with the default frame vs the whole partition'),
       text: `<p>last_default equals the current row on every line. The default frame ends at the current row, so the "last" value it sees is the row itself. Widen the frame to UNBOUNDED FOLLOWING to see the real last value.</p>
-<p>Windows vs GROUP BY: GROUP BY gives one row per site; the window version keeps every day and adds the site total.</p>`,
+<p>Windows vs GROUP BY: GROUP BY gives one row per site; the window version keeps every day and adds the site total. The date filter sits outside, because a WHERE next to the window would run first and shrink the totals.</p>`,
       sql: `SELECT site_id, sum(enrolled) AS total FROM daily GROUP BY site_id ORDER BY 1;
-SELECT site_id, day, enrolled, sum(enrolled) OVER (PARTITION BY site_id) AS site_total,
-       round(100.0 * enrolled / sum(enrolled) OVER (PARTITION BY site_id), 1) AS pct_of_site
-FROM daily WHERE day < date '2026-01-04' ORDER BY site_id, day;` },
+SELECT * FROM (
+  SELECT site_id, day, enrolled, sum(enrolled) OVER (PARTITION BY site_id) AS site_total,
+         round(100.0 * enrolled / sum(enrolled) OVER (PARTITION BY site_id), 1) AS pct_of_site
+  FROM daily
+) x WHERE day < date '2026-01-04' ORDER BY site_id, day;` },
     check([
-      { q: 'Scores 90, 90, 80. What does DENSE_RANK() give the 80?', o: ['3', '2', '1', '80'], a: 1, why: 'DENSE_RANK has no gaps: 1, 1, 2. RANK would give 3.' },
-      { q: 'last_value(x) OVER (ORDER BY day) returns the current row\'s x on every row. Why?', o: ['A bug', 'The default frame ends at the current row', 'ORDER BY is ignored', 'NULLs'], a: 1, why: 'Use ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING.' },
+      { q: 'Scores 90, 90, 80, ranked from high to low. What does DENSE_RANK() give the 80?', o: ['3', '2', '1', '80'], a: 1, why: 'DENSE_RANK has no gaps: 1, 1, 2. RANK would give 3.' },
+      { q: 'Every day appears once. last_value(x) OVER (ORDER BY day) returns the current row\'s x on every row. Why?', o: ['A bug', 'The default frame ends at the current row', 'ORDER BY is ignored', 'NULLs'], a: 1, why: 'Use ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING. If several rows had the same day, the default frame would end at the last of them.' },
       { q: 'How do you keep only the top 3 rows per site?', o: ['WHERE row_number() <= 3', 'ROW_NUMBER() OVER (PARTITION BY site ORDER BY ...) in a subquery, then WHERE rn <= 3', 'LIMIT 3', 'GROUP BY site LIMIT 3'], a: 1, why: 'Window functions run after WHERE, so filter on them one level up.' },
     ]),
     teach('Explain window frames to a colleague: what ROWS, RANGE and GROUPS mean, what the default frame is, and why last_value() looks broken until you change it.'),
@@ -274,7 +280,7 @@ VACUUM ANALYZE;`,
       ['Recursive CTEs', 'WITH RECURSIVE: a starting query UNION ALL a query that refers to the CTE itself, repeated until it returns no rows. Used for trees, graphs and series.'],
       ['CTE inlining', 'Since PG 12, a CTE that is referenced once and has no side effects is folded into the main query, so the planner can push filters into it.'],
       ['MATERIALIZED', 'Forces the CTE to be computed once and stored, acting as an optimization fence. Useful when it is expensive and referenced many times.'],
-      ['NOT MATERIALIZED', 'Forces inlining even when the CTE is referenced more than once.'],
+      ['NOT MATERIALIZED', 'Asks for inlining even when the CTE is referenced more than once. Postgres still materializes a CTE that is recursive, changes data or calls a volatile function such as random().'],
       ['Data-modifying CTEs', 'INSERT, UPDATE or DELETE with RETURNING inside WITH, such as moving rows from one table to another in one statement.'],
       ['LATERAL', 'A subquery in FROM that may refer to columns of tables listed before it. Think "for each row on the left, run this".'],
       ['CROSS JOIN LATERAL', 'Drops left rows for which the subquery returns nothing.'],
@@ -401,16 +407,16 @@ INSERT INTO ingest (study_id, external_id, name) VALUES (1, 'E3', 'Meera')
 ON CONFLICT (study_id, external_id) DO UPDATE SET name = EXCLUDED.name, seen = ingest.seen + 1
 WHERE ingest.name IS DISTINCT FROM EXCLUDED.name
 RETURNING *;`,
-      insight: `The second statement returns nothing: the WHERE skips an update that would change nothing, which saves a new row version, WAL and index work. (xmax &lt;&gt; 0) is a well-known trick to tell an update from an insert in RETURNING.` },
+      insight: `The second statement returns nothing: the WHERE skips an update that would change nothing, which saves a new row version, WAL and index work. (xmax &lt;&gt; 0) is a well-known trick to tell an update from an insert in RETURNING. PostgreSQL 18 has a clean way: RETURNING old IS NULL AS was_insert.` },
     { kind: 'try', title: 'MERGE and RETURNING', short: 'MERGE',
       scene: data(`SELECT * FROM ingest ORDER BY 1, 2`, 'ingest after MERGE'),
-      text: `<p>MERGE takes a source and says what to do when a row matches and when it doesn't, including deleting. RETURNING with merge_action() (PG 17+) reports what happened to each row.</p>`,
+      text: `<p>MERGE takes a source and says what to do when a row matches and when it doesn't, including deleting. RETURNING with merge_action() (PG 17+) reports what happened to each row. <code>AND NOT s.gone</code> matters when the same feed runs twice: without it, the deleted row would be inserted again.</p>`,
       sql: `MERGE INTO ingest t
 USING (VALUES (1, 'E1', 'Asha R', false), (1, 'E3', NULL, true), (1, 'E4', 'Kiran', false)) AS s(study_id, external_id, name, gone)
 ON t.study_id = s.study_id AND t.external_id = s.external_id
 WHEN MATCHED AND s.gone THEN DELETE
 WHEN MATCHED THEN UPDATE SET name = s.name, seen = t.seen + 1
-WHEN NOT MATCHED THEN INSERT (study_id, external_id, name) VALUES (s.study_id, s.external_id, s.name)
+WHEN NOT MATCHED AND NOT s.gone THEN INSERT (study_id, external_id, name) VALUES (s.study_id, s.external_id, s.name)
 RETURNING merge_action(), t.*;`,
       insight: `ON CONFLICT is the safe choice for concurrent upserts, because it uses the unique index to lock the key. Two MERGEs inserting the same new key at once can both see "not matched" and one fails with a unique violation.` },
     { kind: 'try', title: 'Bulk writes: unnest, UPDATE FROM, DELETE USING', short: 'Bulk writes',
@@ -439,8 +445,8 @@ EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT id, last_name FROM 
 SELECT id, last_name FROM patients WHERE (last_name, id) > ('Gupta', 7160) ORDER BY last_name, id LIMIT 20;`,
       insight: `The row comparison (last_name, id) &gt; ('Gupta', 7160) must match the index column order and the ORDER BY. The id tie-breaker makes the order total, so no row is skipped or shown twice.` },
     check([
-      { q: 'Two branches can never return the same row. UNION or UNION ALL?', o: ['UNION, always', 'UNION ALL: it skips the deduplication work', 'They cost the same', 'INTERSECT'], a: 1, why: 'UNION sorts or hashes to remove duplicates that can\'t exist.' },
-      { q: 'Two API workers upsert the same new patient at the same moment. Which is safe without retries?', o: ['MERGE', 'INSERT ... ON CONFLICT on a unique key', 'SELECT then INSERT', 'UPDATE then INSERT if 0 rows'], a: 1, why: 'ON CONFLICT uses the unique index to serialize the two inserts; the others can race.' },
+      { q: 'Two branches can never return the same row, and neither has duplicates of its own. UNION or UNION ALL?', o: ['UNION, always', 'UNION ALL: it skips the deduplication work', 'They cost the same', 'INTERSECT'], a: 1, why: 'UNION sorts or hashes to remove duplicates that can\'t exist.' },
+      { q: 'Two API workers upsert the same new patient at the same moment, in READ COMMITTED. Which always ends in one insert and one update?', o: ['MERGE', 'INSERT ... ON CONFLICT (key) DO UPDATE', 'SELECT then INSERT', 'UPDATE then INSERT if 0 rows'], a: 1, why: 'ON CONFLICT uses the unique index to serialize the two inserts; the others can race.' },
       { q: 'Why does OFFSET 100000 LIMIT 20 get slow?', o: ['LIMIT is slow', 'Postgres must produce and discard 100,000 rows before the 20 you want', 'Indexes stop working after 100,000', 'It sorts twice'], a: 1, why: 'Keyset pagination starts at the last seen key instead.' },
     ]),
     teach('Explain how you would ingest a partner feed of 10,000 patients per batch: the statement you\'d use, why it is safe when two batches overlap, and how you\'d avoid rewriting rows that did not change.'),

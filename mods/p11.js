@@ -51,20 +51,22 @@ CREATE INDEX ps_site_list ON patient_search (site_id, created_at DESC, patient_i
 VACUUM ANALYZE patient_search;` },
     { kind: 'try', title: 'The search query: one branch per mode', short: 'Search query',
       scene: { type: 'plan', caption: 'The name branch: a Bitmap Index Scan on the trigram index. The other branches are pruned.' },
-      text: `<p>A SQL function takes the raw input and picks the branch from its shape. Each branch has its own WHERE and index, and the false branches are skipped by a One-Time Filter. Searches under 3 characters return nothing from the trigram branch.</p>`,
+      text: `<p>A SQL function takes the raw input and picks the branch from its shape. Each branch has its own WHERE and index, and the false branches are skipped by a One-Time Filter. Searches under 3 characters return nothing from the trigram branch. In the name branch LIKE finds parts of a name and % (similarity) forgives typos. The regexp_replace puts a backslash before % and _, so they are searched as plain characters and not as wildcards.</p>`,
       sql: `CREATE FUNCTION search_patients(q text, lim int DEFAULT 20) RETURNS TABLE (patient_id bigint, full_name text, status_norm text, mode text) LANGUAGE sql STABLE AS $$
   SELECT patient_id, full_name, status_norm, 'id' FROM patient_search WHERE q ~ '^\\d+$' AND patient_id = CASE WHEN q ~ '^\\d{1,18}$' THEN q::bigint END
   UNION ALL
-  (SELECT patient_id, full_name, status_norm, 'email' FROM patient_search WHERE q ~ '^[a-z0-9._+-]+@?$' AND q !~ '^\\d+$' AND email_local LIKE rtrim(lower(q), '@') || '%' ORDER BY email_local, patient_id LIMIT lim)
+  (SELECT patient_id, full_name, status_norm, 'email' FROM patient_search WHERE q ~* '^[a-z0-9._+-]+@?$' AND q !~ '^\\d+$' AND email_local LIKE regexp_replace(rtrim(lower(q), '@'), '([%_])', '\\\\\\1', 'g') || '%' ORDER BY email_local, patient_id LIMIT lim)
   UNION ALL
-  (SELECT patient_id, full_name, status_norm, 'phone' FROM patient_search WHERE q ~ '^\\+?[\\d\\s()-]{6,}$' AND q !~ '^\\d+$' AND phone_digits LIKE regexp_replace(q, '\\D', '', 'g') || '%' ORDER BY phone_digits LIMIT lim)
+  (SELECT patient_id, full_name, status_norm, 'phone' FROM patient_search WHERE q ~ '^\\+?[\\d\\s()-]{6,}$' AND q !~ '^\\d+$' AND length(regexp_replace(q, '\\D', '', 'g')) >= 4 AND phone_digits LIKE regexp_replace(q, '\\D', '', 'g') || '%' ORDER BY phone_digits LIMIT lim)
   UNION ALL
-  (SELECT patient_id, full_name, status_norm, 'name' FROM patient_search WHERE length(q) >= 3 AND q ~ '[a-zA-Z]' AND q !~ '@' AND q ~ ' ' AND status_norm <> 'withdrawn' AND full_name LIKE '%' || lower(q) || '%' ORDER BY similarity(full_name, lower(q)) DESC, patient_id LIMIT lim)
+  (SELECT patient_id, full_name, status_norm, 'name' FROM patient_search WHERE length(q) >= 3 AND q ~ '[a-zA-Z]' AND q !~ '@' AND q ~ ' ' AND status_norm <> 'withdrawn' AND (full_name LIKE '%' || regexp_replace(lower(q), '([\\\\%_])', '\\\\\\1', 'g') || '%' OR full_name % lower(q)) ORDER BY similarity(full_name, lower(q)) DESC, patient_id LIMIT lim)
 $$;
 SELECT * FROM search_patients('12017');
-SELECT * FROM search_patients('user1234') LIMIT 3;
+SELECT * FROM search_patients('User1234') LIMIT 3;
 SELECT * FROM search_patients('+1 (555) 017');
-SELECT patient_id, full_name, status_norm FROM patient_search WHERE status_norm <> 'withdrawn' AND full_name LIKE '%ravi nai%' ORDER BY similarity(full_name, 'ravi nai') DESC, patient_id LIMIT 20;`,
+SELECT * FROM search_patients('ravi nayir') LIMIT 3;   -- a typo
+SELECT count(*) AS found_by_dashes FROM search_patients('------');
+SELECT patient_id, full_name, status_norm FROM patient_search WHERE status_norm <> 'withdrawn' AND (full_name LIKE '%ravi nai%' OR full_name % 'ravi nai') ORDER BY similarity(full_name, 'ravi nai') DESC, patient_id LIMIT 20;`,
       insight: `The name branch requires a space here only to keep the demo modes distinct; in your app the input's shape (or an explicit mode from the UI) decides. Check each branch's plan separately: the drawn plan is the name branch written out on its own.` },
     { kind: 'try', title: 'The list view: covering index and keyset pages', short: 'List view',
       scene: { type: 'plan', caption: 'Index Only Scan on the partial covering index, starting after the last row of the previous page.' },
@@ -104,7 +106,7 @@ VACUUM ANALYZE patients;`,
     ], html(NOTE + `<ol style="margin:0;padding-inline-start:20px;font-size:14.5px;display:flex;flex-direction:column;gap:4px"><li>List the top queries by total time from pg_stat_statements.</li><li>For each, EXPLAIN (ANALYZE, BUFFERS) with real parameters.</li><li>Match what you see to a row of this module\'s list.</li><li>Fix, then measure with bench() or your load test: median, p95, p99, and that results are identical.</li><li>Write down the finding, the fix and the numbers.</li></ol>`)),
     { kind: 'try', title: 'Start from pg_stat_statements', short: 'Top queries',
       scene: data(`SELECT left(query, 80) AS query, calls, round(total_exec_time::numeric, 1) AS total_ms, round(mean_exec_time::numeric, 3) AS mean_ms, shared_blks_hit + shared_blks_read AS blocks, temp_blks_written AS temp_blocks FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND query NOT LIKE '%pg_stat_statements%' AND query NOT LIKE 'SELECT pg_stat%' ORDER BY total_exec_time DESC LIMIT 8`, 'Top statements by total time'),
-      text: `<p>Simulate an app's traffic: a correlated config lookup per patient, a JSONB-heavy list, a normalized status filter and a latest-ingestion query. Then read the ranking.</p>`,
+      text: `<p>Simulate an app's traffic: a correlated config lookup per patient, a JSONB-heavy list, a normalized status filter and a latest-ingestion query. Then read the ranking. (On most servers only a superuser may set pg_stat_statements.track; on Aurora it is set in the parameter group.)</p>`,
       sql: `SELECT pg_stat_statements_reset();
 SET pg_stat_statements.track = 'all';
 SELECT p.id, (SELECT st.code FROM studies st WHERE st.id = p.study_id) AS study_code FROM patients p WHERE p.site_id = 5;
@@ -124,7 +126,7 @@ CROSS JOIN LATERAL (SELECT started_at, rows_loaded FROM ingestions i WHERE i.stu
       text: `<p>An EU dashboard filters region = 'eu' and a site in that region. The planner thinks those are independent and underestimates. Extended statistics fix the estimate; a partial covering index for the region serves the query from the index.</p>`,
       sql: `EXPLAIN SELECT id, last_name, status FROM patients WHERE region = 'eu' AND site_id = 6;
 CREATE STATISTICS patients_region_site (dependencies) ON region, site_id FROM patients;
-CREATE INDEX patients_eu_site ON patients (site_id, created_at DESC) INCLUDE (last_name, status) WHERE region = 'eu';
+CREATE INDEX patients_eu_site ON patients (site_id, created_at DESC) INCLUDE (id, last_name, status) WHERE region = 'eu';
 VACUUM ANALYZE patients;
 SELECT id, last_name, status FROM patients WHERE region = 'eu' AND site_id = 6 ORDER BY created_at DESC LIMIT 50;` },
     { kind: 'try', title: 'JSONB projections and needless DISTINCT', short: 'Projection',
@@ -134,9 +136,9 @@ SELECT id, last_name, status FROM patients WHERE region = 'eu' AND site_id = 6 O
 SELECT (SELECT count(*) FROM patients p JOIN appointments a ON a.patient_id = p.id WHERE p.site_id = 5) AS rows_before_distinct,
        (SELECT count(*) FROM (SELECT DISTINCT p.id, p.last_name FROM patients p JOIN appointments a ON a.patient_id = p.id WHERE p.site_id = 5) d) AS rows_after_distinct,
        (SELECT count(*) FROM patients p WHERE p.site_id = 5 AND EXISTS (SELECT 1 FROM appointments a WHERE a.patient_id = p.id)) AS rows_from_exists;`,
-      insight: `The DISTINCT version builds every joined row, then sorts or hashes them away; EXISTS stops at the first appointment per patient. Before replacing a query, prove the new one returns the same rows: (old EXCEPT new) and (new EXCEPT old) must both be empty. Module 50 makes this part of every benchmark.` },
+      insight: `The DISTINCT version builds every joined row, then sorts or hashes them away; EXISTS stops at the first appointment per patient. Before replacing a query, prove the new one returns the same rows: (old EXCEPT ALL new) and (new EXCEPT ALL old) must both be empty. Without ALL, a row returned twice instead of once goes unnoticed. Module 50 makes this part of every benchmark.` },
     check([
-      { q: 'pg_stat_statements shows SELECT code FROM studies WHERE id = $1 with 2 million calls a day. Best first fix?', o: ['An index on studies.id', 'Load study configuration once (join, batch or app cache) instead of once per patient', 'More work_mem', 'Partition studies'], a: 1, why: 'The query is already fast; it runs far too often.' },
+      { q: 'pg_stat_statements shows SELECT code FROM studies WHERE id = $1 with 2 million calls a day at 0.05 ms each. Every request asks for the same study many times. Best first fix?', o: ['An index on studies.id', 'Load study configuration once (join, batch or app cache) instead of once per patient', 'More work_mem', 'Partition studies'], a: 1, why: 'The query is already fast; it runs far too often.' },
       { q: '"Latest successful ingestion per study" scans and sorts all done rows. Index?', o: ['(status)', '(study_id, started_at DESC) WHERE status = \'done\'', '(started_at)', 'GIN on source'], a: 1, why: 'A composite partial index in the query\'s order.' },
       { q: 'A query has DISTINCT because a join produced duplicates. Better fix?', o: ['Keep DISTINCT', 'Rewrite the join as EXISTS or aggregate before joining, then drop DISTINCT', 'Add an index', 'Use GROUP BY instead'], a: 1, why: 'Avoid creating duplicates instead of removing them.' },
     ]),
@@ -170,15 +172,17 @@ CREATE TABLE partner_patients (study_id int NOT NULL, external_id text, patient_
 INSERT INTO partner_patients (study_id, external_id, patient_id) SELECT 1 + g % 5, CASE WHEN g % 7 = 0 THEN NULL ELSE 'X' || g END, g FROM generate_series(1, 200) g;
 SELECT count(*) AS rows, count(DISTINCT (study_id, external_id, patient_id)) AS distinct_records FROM partner_patients;` },
     { kind: 'try', title: 'Fix it: dedupe, constrain, upsert', short: 'Fix duplicates',
-      scene: data(`SELECT conname, pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conrelid = 'partner_patients'::regclass AND contype = 'u'`, 'Unique rule on partner_patients'),
-      text: `<p>Remove the copies (keeping the earliest per key), add a unique rule that treats NULL as a value, and make ingestion an upsert. Replaying the batch now changes nothing.</p>`,
-      sql: `DELETE FROM partner_patients a USING partner_patients b
-WHERE a.ctid > b.ctid AND a.study_id = b.study_id AND a.external_id IS NOT DISTINCT FROM b.external_id AND a.patient_id = b.patient_id;
-ALTER TABLE partner_patients ADD CONSTRAINT partner_once UNIQUE NULLS NOT DISTINCT (study_id, external_id, patient_id);
+      scene: data(`SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'partner_patients'`, 'Unique rules on partner_patients'),
+      text: `<p>Remove the copies, keeping the one received first. Then add two unique rules: one record per partner id, and for records without a partner id, one per patient. Make ingestion an upsert, and replaying the batch changes nothing.</p>`,
+      sql: `DELETE FROM partner_patients WHERE ctid IN (SELECT ctid FROM (
+  SELECT ctid, row_number() OVER (PARTITION BY study_id, external_id, CASE WHEN external_id IS NULL THEN patient_id END ORDER BY received_at, ctid) AS copy_no
+  FROM partner_patients) x WHERE copy_no > 1);
+CREATE UNIQUE INDEX partner_once ON partner_patients (study_id, external_id);
+CREATE UNIQUE INDEX partner_once_no_id ON partner_patients (study_id, patient_id) WHERE external_id IS NULL;
 INSERT INTO partner_patients (study_id, external_id, patient_id) SELECT 1 + g % 5, CASE WHEN g % 7 = 0 THEN NULL ELSE 'X' || g END, g FROM generate_series(1, 200) g
-ON CONFLICT ON CONSTRAINT partner_once DO NOTHING;
+ON CONFLICT DO NOTHING;
 SELECT count(*) AS rows_after_replay FROM partner_patients;`,
-      insight: `NULLS NOT DISTINCT needs PG 15+. On older versions, use a partial unique index for the NULL case: UNIQUE (study_id, patient_id) WHERE external_id IS NULL, plus the normal one.` },
+      insight: `The first rule lets NULLs repeat, so it needs the second one. A single rule UNIQUE NULLS NOT DISTINCT (study_id, external_id, patient_id) (PG 15+) looks simpler, but it would accept the same partner id twice with two different patients. If one partner id already points to two patients, look at those rows by hand before you delete one.` },
     { kind: 'try', title: 'JSONB profile writes: atomic and versioned', short: 'Profile writes',
       scene: { type: 'timeline', id: 'jsonb_atomic', caption: 'Two concurrent jsonb_set updates of different keys: both survive.' },
       text: `<p>Audit every profile write path. Writes that change one key become jsonb_set in SQL (no lost updates); writes from a form the user edited for minutes use a version column, so a stale save is refused instead of overwriting.</p>`,
@@ -196,7 +200,7 @@ INSERT INTO partner_patients (study_id, external_id, patient_id) VALUES (1, 'P50
 INSERT INTO partner_patients (study_id, external_id, patient_id) VALUES (2, 'X1', 1);
 COMMIT;`,
       keepGoing: true,
-      insight: `The third insert repeats an existing partner record (study 2, X1, patient 1), which conflicts with the unique rule from step 3, so the whole registration rolls back, patient 5000 included. Map each API endpoint to the transactions it opens; more than one per business operation is a finding.` },
+      insight: `The third insert repeats an existing partner record (study 2, X1, patient 1), which conflicts with the first unique rule from step 3, so the whole registration rolls back, patient 5000 included. Map each API endpoint to the transactions it opens; more than one per business operation is a finding.` },
     check([
       { q: 'UNIQUE (study_id, external_id) exists, yet duplicate partner rows with NULL external_id appear. Why?', o: ['A bug', 'NULLs are distinct by default, so they never conflict', 'The index is invalid', 'Replication'], a: 1, why: 'Use NULLS NOT DISTINCT or a partial unique index.' },
       { q: 'An ingestion job does SELECT ... then INSERT if no row was found. What can go wrong with two workers?', o: ['Nothing', 'Both see no row and both insert: a duplicate (or a unique violation)', 'Deadlock always', 'It is slower only'], a: 1, why: 'Use INSERT ... ON CONFLICT on a unique key.' },
@@ -251,7 +255,7 @@ SELECT indexrelname, idx_scan FROM pg_stat_user_indexes WHERE schemaname = curre
 SELECT pg_size_pretty(wal_bytes) AS wal_since_reset, wal_records, wal_fpi, stats_reset FROM pg_stat_wal;` },
     { kind: 'try', title: 'Snapshots for trends', short: 'Snapshots',
       scene: data(`SELECT taken_at, relname, n_dead_tup, total_bytes FROM health_snapshots ORDER BY taken_at, relname LIMIT 12`, 'health_snapshots'),
-      text: `<p>One baseline tells you little. A table of snapshots, taken daily by a scheduled job, shows trends: a dead count that keeps rising, an index that keeps growing. The second snapshot here comes after some churn.</p>`,
+      text: `<p>One baseline tells you little. A table of snapshots, taken daily by a scheduled job, shows trends: a dead count that keeps rising, an index that keeps growing. The second snapshot here comes after some churn. Subtract the first from the last: a negative number means the table shrank or was cleaned.</p>`,
       sql: `CREATE TABLE health_snapshots AS
 SELECT now() AS taken_at, s.relname, s.n_live_tup, s.n_dead_tup, s.n_tup_upd, s.n_tup_hot_upd, pg_total_relation_size(s.relid) AS total_bytes
 FROM pg_stat_user_tables s WHERE s.schemaname = current_schema();
@@ -260,7 +264,9 @@ SELECT pg_stat_force_next_flush();
 INSERT INTO health_snapshots
 SELECT now() + interval '1 day', s.relname, s.n_live_tup, s.n_dead_tup, s.n_tup_upd, s.n_tup_hot_upd, pg_total_relation_size(s.relid)
 FROM pg_stat_user_tables s WHERE s.schemaname = current_schema();
-SELECT relname, max(n_dead_tup) - min(n_dead_tup) AS dead_growth, pg_size_pretty(max(total_bytes) - min(total_bytes)) AS size_growth FROM health_snapshots GROUP BY relname ORDER BY 2 DESC;`,
+SELECT b.relname, b.n_dead_tup - a.n_dead_tup AS dead_growth, pg_size_pretty(b.total_bytes - a.total_bytes) AS size_growth
+FROM health_snapshots a JOIN health_snapshots b USING (relname)
+WHERE a.taken_at = (SELECT min(taken_at) FROM health_snapshots) AND b.taken_at = (SELECT max(taken_at) FROM health_snapshots) ORDER BY 2 DESC;`,
       insight: `Counters reset on pg_stat_reset() and on some restarts. Keep stats_reset with each snapshot and only compare snapshots from the same window. (The second snapshot's time is shifted a day here to stand for tomorrow's run.)` },
     check([
       { q: 'Which number does pg_stat_statements NOT give you?', o: ['Mean time', 'p95 latency', 'Calls', 'Temp blocks'], a: 1, why: 'It keeps mean, min, max and stddev. Percentiles come from app metrics or load tests.' },
@@ -288,7 +294,7 @@ SELECT relname, max(n_dead_tup) - min(n_dead_tup) AS dead_growth, pg_size_pretty
       ['WAL overhead', 'Bytes of WAL per operation (LSN difference or pg_stat_wal): affects replicas, backups and Aurora I/O.'],
       ['CPU and I/O', 'Buffers per query (EXPLAIN BUFFERS), blocks read, and on Aurora CPUUtilization, VolumeReadIOPs and Database Insights load.'],
       ['Concurrent correctness', 'Run the concurrency scenarios (lost updates, duplicates) against the new code, not just the happy path.'],
-      ['Result equivalence', 'Prove old and new queries return the same rows: (A EXCEPT B) and (B EXCEPT A) both empty, on real data and edge cases.'],
+      ['Result equivalence', 'Prove old and new queries return the same rows: (A EXCEPT ALL B) and (B EXCEPT ALL A) both empty (without ALL, duplicates go unnoticed), on real data and edge cases.'],
       ['Cost savings', 'Turn the gain into money: fewer vCPUs, a smaller instance, fewer I/O requests, a reader you can remove.'],
       ['Decision records', 'Write down the problem, options, measurements, decision and date, so the next person knows why.'],
       ['Rollback criteria', 'Before shipping, decide what number would make you undo it (p95 worse by 20 %, write latency up by 10 %) and how you would undo it.'],
@@ -296,23 +302,26 @@ SELECT relname, max(n_dead_tup) - min(n_dead_tup) AS dead_growth, pg_size_pretty
 \\set pid random(1, 30000)
 SELECT at, kind FROM appointments WHERE patient_id = :pid ORDER BY at DESC LIMIT 1;
 
-# 32 clients, 4 threads, 60 seconds, latency percentiles every 10 s
+# 32 clients, 4 threads, 60 seconds, average latency every 10 s.
+# pgbench prints no percentiles: compute p95 and p99 from the --log files.
 pgbench -n -c 32 -j 4 -T 60 -P 10 -f latest_status.sql --log --sampling-rate=0.1 mydb</pre>`)),
     { kind: 'try', title: 'Baseline, then before and after', short: 'Before and after',
       scene: data(`SELECT * FROM bench_results ORDER BY id`, 'bench_results'),
-      text: `<p>Record every measurement in a table with its label, so results stay comparable. The target: count of a study's screening patients, before and after an index.</p>`,
+      text: `<p>Record every measurement in a table with its label, so results stay comparable. The target: count of a study's screening patients, before and after an index. Reads get faster, inserts get slower: measure both, both times.</p>`,
       sql: `CREATE TABLE bench_results (id int GENERATED ALWAYS AS IDENTITY, label text, runs int, median_ms numeric, p95_ms numeric, p99_ms numeric, max_ms numeric, at timestamptz DEFAULT now());
 INSERT INTO bench_results (label, runs, median_ms, p95_ms, p99_ms, max_ms) SELECT 'baseline: no index', * FROM bench($$SELECT count(*) FROM patients WHERE study_id = 7 AND status = 'screening'$$, 30);
+INSERT INTO bench_results (label, runs, median_ms, p95_ms, p99_ms, max_ms) SELECT 'baseline: insert 1000 patients', * FROM bench($$INSERT INTO patients (id, site_id, study_id, first_name, last_name, status, created_at) SELECT 1000000 + g + (random() * 1e9)::bigint, 1, 7, 'B', 'B', 'screening', now() FROM generate_series(1, 1000) g$$, 5);
+DELETE FROM patients WHERE id > 1000000;   -- take the test rows out again
 CREATE INDEX patients_study_status ON patients (study_id, status);
-ANALYZE patients;
+VACUUM ANALYZE patients;
 INSERT INTO bench_results (label, runs, median_ms, p95_ms, p99_ms, max_ms) SELECT 'after: (study_id, status) index', * FROM bench($$SELECT count(*) FROM patients WHERE study_id = 7 AND status = 'screening'$$, 30, 10);
-INSERT INTO bench_results (label, runs, median_ms, p95_ms, p99_ms, max_ms) SELECT 'write path: insert 1000 patients', * FROM bench($$INSERT INTO patients (id, site_id, study_id, first_name, last_name, status, created_at) SELECT 1000000 + g + (random() * 1e9)::bigint, 1, 7, 'B', 'B', 'screening', now() FROM generate_series(1, 1000) g$$, 5);` },
+INSERT INTO bench_results (label, runs, median_ms, p95_ms, p99_ms, max_ms) SELECT 'after: insert 1000 patients', * FROM bench($$INSERT INTO patients (id, site_id, study_id, first_name, last_name, status, created_at) SELECT 1000000 + g + (random() * 1e9)::bigint, 1, 7, 'B', 'B', 'screening', now() FROM generate_series(1, 1000) g$$, 5);` },
     { kind: 'try', title: 'Prove two queries return the same rows', short: 'Equivalence',
       scene: data(`SELECT 'run the step' AS hint`, 'Counts are in the results panel'),
-      text: `<p>Two ways to get each patient's latest appointment, for one site. Before comparing speed, check the results: both EXCEPT directions must return zero rows.</p>`,
+      text: `<p>Two ways to get each patient's latest appointment, for one site. Before comparing speed, check the results: both EXCEPT ALL directions must return zero rows. ALL also catches a row that comes back twice.</p>`,
       sql: `CREATE TEMP TABLE a_old AS SELECT DISTINCT ON (ap.patient_id) ap.patient_id, ap.at, ap.kind FROM appointments ap JOIN patients p ON p.id = ap.patient_id WHERE p.site_id = 9 ORDER BY ap.patient_id, ap.at DESC, ap.id DESC;
 CREATE TEMP TABLE a_new AS SELECT p.id AS patient_id, l.at, l.kind FROM patients p CROSS JOIN LATERAL (SELECT at, kind FROM appointments WHERE patient_id = p.id ORDER BY at DESC, id DESC LIMIT 1) l WHERE p.site_id = 9;
-SELECT (SELECT count(*) FROM (SELECT * FROM a_old EXCEPT SELECT * FROM a_new) x) AS only_in_old, (SELECT count(*) FROM (SELECT * FROM a_new EXCEPT SELECT * FROM a_old) y) AS only_in_new, (SELECT count(*) FROM a_old) AS rows_compared;`,
+SELECT (SELECT count(*) FROM (SELECT * FROM a_old EXCEPT ALL SELECT * FROM a_new) x) AS only_in_old, (SELECT count(*) FROM (SELECT * FROM a_new EXCEPT ALL SELECT * FROM a_old) y) AS only_in_new, (SELECT count(*) FROM a_old) AS rows_compared;`,
       insight: `Both 0 means equal as sets. If order matters to the API, compare with row numbers too. Run it on edge cases: patients with no appointments, ties on at, NULLs.` },
     { kind: 'try', title: 'Compare implementations fairly', short: 'Compare',
       scene: data(`SELECT label, median_ms, p95_ms, p99_ms FROM bench_results ORDER BY id`, 'bench_results'),
@@ -341,7 +350,7 @@ Options   1. (study_id, status) B-tree   2. partial index per status
           3. cached counts table
 Measured  baseline p50 ? / p95 ? ms; option 1 p50 ? / p95 ? ms
           write path +? % ; WAL per insert +? bytes; index ? MB
-Correct   EXCEPT both ways: 0 / 0 rows
+Correct   EXCEPT ALL both ways: 0 / 0 rows
 Decision  Option 1: largest read gain, small write cost
 Rollback  if insert p95 rises > 10 % or CPU does not drop within
           a week: DROP INDEX CONCURRENTLY patients_study_status

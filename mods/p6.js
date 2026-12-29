@@ -75,8 +75,8 @@ UPDATE acct SET balance = 0;`,
       err: true,
       insight: `Retry on SQLSTATE 40001 (serialization_failure) and 40P01 (deadlock_detected). Retry the whole transaction, not the failed statement, because its earlier reads may be stale. Modules 30 and 32 show retry loops.` },
     check([
-      { q: 'A transfer debits one account, then the credit fails a constraint. What does the database contain afterwards?', o: ['The debit only', 'Neither change: the transaction is rolled back as a unit', 'The credit only', 'It depends on autocommit'], a: 1, why: 'Atomicity: all or nothing.' },
-      { q: 'After an error inside BEGIN, every statement fails with "current transaction is aborted". How do you continue?', o: ['Run COMMIT', 'ROLLBACK, or ROLLBACK TO a savepoint taken before the error', 'Restart Postgres', 'Wait'], a: 1, why: 'COMMIT on an aborted transaction just rolls back.' },
+      { q: 'One transaction debits an account, then its credit to another account fails a constraint. What does the database contain afterwards?', o: ['The debit only', 'Neither change: the transaction is rolled back as a unit', 'The credit only', 'It depends on autocommit'], a: 1, why: 'Atomicity: all or nothing.' },
+      { q: 'After an error inside BEGIN, every statement fails with "current transaction is aborted". You took a savepoint before the error. How do you continue and keep the work before it?', o: ['Run COMMIT', 'ROLLBACK TO the savepoint', 'Restart Postgres', 'Wait'], a: 1, why: 'COMMIT and plain ROLLBACK also end the error state, but they undo the whole transaction.' },
       { q: 'A migration does CREATE TABLE, ALTER TABLE and an UPDATE in one transaction, and the UPDATE fails. What is left?', o: ['The new table', 'Nothing: DDL is transactional in Postgres', 'A broken schema', 'Half the UPDATE'], a: 1, why: 'Postgres rolls back DDL like any other change.' },
     ]),
     teach('Explain atomicity and savepoints to a backend developer using a money transfer example, including what happens to the transaction after an error and how a retry should work.'),
@@ -221,7 +221,7 @@ COMMIT;` },
 SET statement_timeout = '30s';
 SHOW lock_timeout;
 RESET lock_timeout; RESET statement_timeout;`,
-      insight: `Migrations: SET lock_timeout = '2s' (or less), and retry the DDL in a loop. Better to fail fast and try again than to queue the whole application behind you. timeouts are not enforced in this in-browser Postgres, so the recordings come from a real server.` },
+      insight: `Migrations: SET lock_timeout = '2s' (or less), and retry the DDL in a loop. Better to fail fast and try again than to queue the whole application behind you. Timeouts are not enforced in this in-browser Postgres, so the recordings come from a real server.` },
     { kind: 'try', title: 'SKIP LOCKED and advisory locks', short: 'Advisory',
       scene: { type: 'timeline', id: 'advisory', caption: 'Only one session can hold advisory lock 42 at a time.' },
       text: `<p>Advisory locks are numbers your app agrees on. Use the transaction-level form where possible so the lock can't outlive the work. The <i>skiplocked</i> recording shows two workers taking different jobs.</p>`,
@@ -267,9 +267,9 @@ INSERT INTO prof VALUES (1, '{"lang": "en", "tags": []}');`,
       scene: { type: 'timeline', id: 'jsonb_lost', caption: 'Two services read the profile, each changes a different key in Python and writes the whole document back. A\'s language change is lost.' },
       text: `<p>This is the bug that bites services sharing a JSONB profile. Each writes the whole document, so the later write erases the earlier one's change even though they edited different keys. The recording <i>jsonb_atomic</i> fixes it with jsonb_set in SQL: B waits for A's row lock, then applies its change to A's committed version.</p>`,
       sql: `UPDATE prof SET profile = jsonb_set(profile, '{lang}', '"hi"') WHERE id = 1;
-UPDATE prof SET profile = jsonb_set(profile, '{tags}', (profile -> 'tags') || '"vip"') WHERE id = 1;
+UPDATE prof SET profile = jsonb_set(profile, '{tags}', coalesce(profile -> 'tags', '[]') || '"vip"') WHERE id = 1;
 SELECT profile FROM prof WHERE id = 1;`,
-      insight: `jsonb_set and || run on the current row version inside the UPDATE, after any row lock wait, so concurrent edits to different keys both survive. Building the whole document in Python never does.` },
+      insight: `jsonb_set and || run on the current row version inside the UPDATE, after any row lock wait, so concurrent edits to different keys both survive. Keep the coalesce: jsonb_set returns NULL if the new value is NULL, so on a profile without tags it would wipe the whole document. Building the whole document in Python never does.` },
     { kind: 'try', title: 'Optimistic locking with a version column', short: 'Optimistic',
       scene: { type: 'timeline', id: 'optimistic', caption: 'Both read version 1. A\'s compare-and-swap succeeds (version becomes 2); B\'s matches no row, so B knows to reload.' },
       text: `<p>The UPDATE only succeeds if the version is still the one you read. UPDATE 0 (no rows) is the signal: someone changed it; reload, re-apply the user's change and retry, or show a conflict.</p>`,
@@ -296,23 +296,27 @@ UPDATE jobs j SET status = 'running', taken_at = now() FROM next WHERE j.id = ne
       insight: `Index the queue on the condition you poll (a partial index WHERE status = 'queued' stays tiny) and delete or archive finished jobs, or the queue table bloats and polling slows down.` },
     { kind: 'try', title: 'Transactional outbox and the limits of 2PC', short: 'Outbox',
       scene: data(`SELECT * FROM outbox ORDER BY id`, 'outbox'),
-      text: `<p>The status change and its event commit together or not at all. A separate publisher reads unsent rows, publishes them, and marks them sent: at least once, so consumers must be idempotent.</p>
+      text: `<p>The status change and its event commit together or not at all. A separate publisher reads unsent rows, publishes them, and only then marks them sent. If it crashes in between, it sends them again: at least once, so consumers must be idempotent. Marking them first would lose events in the same crash.</p>
 <p>The last statement tries two-phase commit, which is off by default (max_prepared_transactions = 0).</p>`,
       sql: `CREATE TABLE outbox (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, topic text, payload jsonb, sent_at timestamptz);
 BEGIN;
 UPDATE acct SET balance = balance - 20 WHERE id = 1;
 INSERT INTO outbox (topic, payload) VALUES ('balance.changed', '{"acct": 1, "delta": -20}');
 COMMIT;
-WITH batch AS (SELECT id FROM outbox WHERE sent_at IS NULL ORDER BY id LIMIT 100 FOR UPDATE SKIP LOCKED)
-UPDATE outbox o SET sent_at = now() FROM batch WHERE o.id = batch.id RETURNING o.id, o.topic;
+-- the publisher: read a batch and keep it locked
+BEGIN;
+SELECT id, topic, payload FROM outbox WHERE sent_at IS NULL ORDER BY id LIMIT 100 FOR UPDATE SKIP LOCKED;
+-- here the program sends these events and waits for the broker's answer, then marks the ids it sent
+UPDATE outbox SET sent_at = now() WHERE id = ANY ('{1}') RETURNING id, sent_at IS NOT NULL AS sent;
+COMMIT;
 BEGIN;
 UPDATE acct SET balance = balance + 1 WHERE id = 2;
 PREPARE TRANSACTION 'tx-1';`,
       err: true },
     check([
-      { q: 'Two services update different keys of the same JSONB profile by reading it, editing it in Python and writing it back. What happens?', o: ['Both changes survive', 'The later write erases the earlier one\'s change', 'Postgres merges them', 'Deadlock'], a: 1, why: 'Whole-document writes race. Use jsonb_set in SQL, FOR UPDATE, or a version column.' },
+      { q: 'Two services read the same JSONB profile. Each edits a different key in Python, then both write the whole document back (READ COMMITTED). What happens?', o: ['Both changes survive', 'The later write erases the earlier one\'s change', 'Postgres merges them', 'Deadlock'], a: 1, why: 'Whole-document writes race. Use jsonb_set in SQL, FOR UPDATE, or a version column.' },
       { q: 'Optimistic update: UPDATE ... WHERE id = 7 AND version = 3 reports UPDATE 0. Meaning?', o: ['Row 7 was deleted, always', 'Someone changed (or deleted) the row since you read version 3; reload and retry or report a conflict', 'Success', 'Index missing'], a: 1, why: 'Zero rows matched the version you expected.' },
-      { q: 'How do you publish an event exactly when a row change commits?', o: ['Publish to Kafka inside the transaction', 'Insert into an outbox table in the same transaction and publish from it afterwards', 'Use a trigger to call HTTP', 'Two-phase commit by default'], a: 1, why: 'The outbox row commits atomically with the change; publishing is retried until done.' },
+      { q: 'How do you make sure an event is published if, and only if, a row change commits?', o: ['Publish to Kafka inside the transaction', 'Insert into an outbox table in the same transaction and publish from it afterwards', 'Use a trigger to call HTTP', 'Two-phase commit by default'], a: 1, why: 'The outbox row commits atomically with the change; publishing follows soon after and is retried until done, so consumers may see it twice.' },
     ]),
     teach('Explain how you would stop concurrent services from overwriting each other\'s changes to a patient profile: compare atomic jsonb_set, SELECT FOR UPDATE and a version column, and say which you\'d choose for each write path.'),
   ]

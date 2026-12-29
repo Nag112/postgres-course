@@ -161,7 +161,7 @@ SET enable_nestloop = off; SET enable_mergejoin = on;
 EXPLAIN (ANALYZE, COSTS OFF, BUFFERS OFF) SELECT count(*) FROM patients p JOIN appointments ap ON ap.patient_id = p.id WHERE p.site_id = 7;
 RESET enable_hashjoin; RESET enable_mergejoin; RESET enable_nestloop;
 SELECT count(*) FROM patients p JOIN appointments ap ON ap.patient_id = p.id WHERE p.site_id = 7;`,
-      insight: `enable_* settings don't forbid an algorithm; they add a huge cost to it. Use them to learn and to test, never as a production fix.` },
+      insight: `enable_* settings don't forbid an algorithm. PostgreSQL 18 prefers the plan with the fewest switched-off steps; older versions added a huge cost instead. Use them to learn and to test, never as a production fix.` },
     { kind: 'try', title: 'Hash joins that spill', short: 'Hash batches',
       scene: { type: 'plan', caption: 'Hash Batches above 1: the hash table didn\'t fit in work_mem and was split.' },
       text: `<p>Joining all 60,000 appointments to all 20,000 patients needs a hash table of patients. With work_mem at 64 kB it is split into batches written to temp files.</p>`,
@@ -185,7 +185,7 @@ UNION ALL
 (SELECT at, patient_id FROM appointments WHERE patient_id = 9 ORDER BY at)
 ORDER BY at LIMIT 4;` },
     check([
-      { q: 'Outer side: 3 rows. Inner side: 50 million rows with an index on the join key. Best join?', o: ['Hash Join', 'Nested Loop with a parameterized index scan', 'Merge Join', 'Cross join'], a: 1, why: 'Three index lookups beat hashing 50 million rows.' },
+      { q: 'Outer side: 3 rows. Inner side: 50 million rows with a unique index on the join key. Best join?', o: ['Hash Join', 'Nested Loop with a parameterized index scan', 'Merge Join', 'Cross join'], a: 1, why: 'Three index lookups beat hashing 50 million rows.' },
       { q: 'Hash Join shows Batches: 16. What does it mean?', o: ['16 parallel workers', 'The hash table didn\'t fit in work_mem and was split into 16 parts on disk', '16 loops', 'A bug'], a: 1, why: 'More work_mem, or a smaller inner side, brings it back to 1 batch.' },
       { q: 'Which node lets ORDER BY a, b use an index on (a)?', o: ['Top-N heapsort', 'Incremental Sort', 'HashAggregate', 'Materialize'], a: 1, why: 'Input sorted on a prefix only needs sorting within each prefix group.' },
     ]),
@@ -265,7 +265,7 @@ SELECT * FROM patients WHERE status = 'screening';`,
     check([
       { q: 'The planner estimates 300 rows for WHERE city = \'Pune\' AND postcode = \'411001\', and 4,800 come back. Most likely fix?', o: ['More work_mem', 'CREATE STATISTICS (dependencies) ON city, postcode, then ANALYZE', 'REINDEX', 'random_page_cost = 1'], a: 1, why: 'Related columns break the independence assumption.' },
       { q: 'n_distinct = -0.5 in pg_stats means…', o: ['Half the values are NULL', 'Distinct values are about half the row count, and scale with the table', 'Negative values', 'Statistics are missing'], a: 1, why: 'Negative n_distinct is a fraction of rows.' },
-      { q: 'A prepared query is fast for rare statuses and slow for common ones after a few calls. Why?', o: ['Caching', 'After 5 runs it switched to a generic plan suited to rare values', 'Locks', 'Autovacuum'], a: 1, why: 'Use force_custom_plan or different queries for very skewed parameters.' },
+      { q: 'A prepared query was fast for every status. After a few calls it got slow for common ones, and EXPLAIN EXECUTE now shows $1 instead of the value. Why?', o: ['Caching', 'After 5 runs it switched to a generic plan suited to rare values', 'Locks', 'Autovacuum'], a: 1, why: 'Use force_custom_plan or different queries for very skewed parameters.' },
     ]),
     teach('Explain how Postgres estimates the rows for WHERE region = \'eu\' AND status = \'screening\', why that can be wrong, and two ways you\'d fix it.'),
   ]
@@ -300,8 +300,8 @@ ANALYZE patients;`,
     ], html(table(['Instead of', 'Write'], [['WHERE date_trunc(\'day\', created_at) = \'2025-03-01\'', 'WHERE created_at >= \'2025-03-01\' AND created_at < \'2025-03-02\''], ['WHERE id = 42.0 (numeric)', 'WHERE id = 42 (same type as the column)'], ['WHERE lower(email) = $1 (no matching index)', 'an index on lower(email), or a stored normalized column'], ['SELECT DISTINCT … over a key join', 'no DISTINCT, or EXISTS'], ['for p in patients: query(p.id)', 'one query with WHERE id = ANY($1)']]))),
     { kind: 'try', title: 'Sargable rewrites', short: 'Sargable',
       scene: { type: 'plan', caption: 'The range on the bare column: an index scan.' },
-      text: `<p>The first form wraps created_at in date_trunc, so the index can't be used. The range form leaves the column alone. Same rows, different plans.</p>`,
-      sql: `EXPLAIN (COSTS OFF) SELECT count(*) FROM patients WHERE date_trunc('day', created_at) = timestamptz '2025-03-01 00:00+00';
+      text: `<p>The first form wraps created_at in date_trunc, so the index can't be used. The range form leaves the column alone. Same rows, different plans. The third argument, 'UTC', matters: without it date_trunc cuts days in the session's time zone, and in India the first query would find nothing.</p>`,
+      sql: `EXPLAIN (COSTS OFF) SELECT count(*) FROM patients WHERE date_trunc('day', created_at, 'UTC') = timestamptz '2025-03-01 00:00+00';
 SELECT count(*) FROM patients WHERE created_at >= timestamptz '2025-03-01 00:00+00' AND created_at < timestamptz '2025-03-02 00:00+00';` },
     { kind: 'try', title: 'Types that silently break an index', short: 'Implicit casts',
       scene: { type: 'plan', caption: 'With the right type the primary key index is used.' },
@@ -324,7 +324,7 @@ SELECT 'batched' AS approach, median_ms FROM bench($$SELECT * FROM appointments 
       insight: `This measures only database time. In Module 33 the same N+1 pattern shows up in SQLAlchemy as lazy loading, and selectinload turns it into one query.` },
     { kind: 'try', title: 'Normalized status: three designs compared', short: 'Status filter',
       scene: data(`SELECT relname AS index, pg_size_pretty(pg_relation_size(oid)) AS size FROM pg_class WHERE relnamespace = current_schema()::regnamespace AND relname LIKE 'st\\_%' ORDER BY 1`, 'Indexes built in this step'),
-      text: `<p>The filter lower(replace(coalesce(status, ''), '-', '_')) = 'active_enrollment' recomputes text on every row. Three fixes, measured:</p>
+      text: `<p>The filter lower(replace(coalesce(status, ''), '-', '_')) = 'active_enrollment' recomputes text on every row. Three fixes; the step measures the first two:</p>
 <p>1. An expression index on exactly that expression. 2. A stored generated column with a plain index. 3. Clean the data once and enforce one spelling with a CHECK.</p>`,
       sql: `SELECT 'no index' AS design, median_ms, p95_ms FROM bench($$SELECT count(*) FROM patients WHERE lower(replace(coalesce(status, ''), '-', '_')) = 'active_enrollment'$$, 10);
 CREATE INDEX st_expr ON patients (lower(replace(coalesce(status, ''), '-', '_')));
@@ -344,7 +344,7 @@ SELECT 'LATERAL' AS version, * FROM bench($$SELECT p.id, l.at FROM patients p CR
       insight: `Before trusting a winner: check both return the same rows (EXCEPT both ways returns nothing), run on realistic data volumes, and repeat on the real server. This page runs in one browser thread, so absolute numbers mean little; the comparison is what counts.` },
     check([
       { q: 'WHERE created_at::date = \'2025-03-01\' doesn\'t use the index on created_at. Best rewrite?', o: ['Add an index on created_at::text', 'created_at >= \'2025-03-01\' AND created_at < \'2025-03-02\'', 'Use LIKE', 'Increase work_mem'], a: 1, why: 'Keep the column bare so the B-tree can range-scan it.' },
-      { q: 'Your API makes 1 + 300 queries per request. The database time per query is 0.2 ms. Where does the time go?', o: ['Disk', 'Mostly network round trips and driver overhead, about 300 of them', 'Planning', 'Locks'], a: 1, why: 'Batch into one query with = ANY($1) or a join.' },
+      { q: 'Your API makes 1 + 300 queries per request, one after another. Each takes 0.2 ms in the database and 1 ms on the network and in the driver. Where does the time go?', o: ['Disk', 'Mostly network round trips and driver overhead, about 300 of them', 'Planning', 'Locks'], a: 1, why: 'About 300 ms of round trips against 60 ms of database time. Batch into one query with = ANY($1) or a join.' },
       { q: 'Which number best describes what most users feel, and which shows the worst common case?', o: ['Average and max', 'Median (p50) and p95/p99', 'Min and max', 'Total and count'], a: 1, why: 'The median is typical; tails show the slow requests people complain about.' },
     ]),
     teach('Explain how you would speed up a slow endpoint that filters on a normalized status, step by step: how you\'d measure, which three designs you\'d compare, and how you\'d prove the new query returns the same rows.'),

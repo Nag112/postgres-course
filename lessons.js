@@ -189,7 +189,7 @@ SELECT ctid, xmin, xmax, * FROM acct;
 SELECT lp, t_xmin, t_xmax, t_ctid, t_infomask2 FROM heap_page_items(get_raw_page('acct', 0));` },
     { kind: 'try', title: 'DELETE only sets xmax', short: 'DELETE',
       scene: { type: 'mvcc', rel: 'acct', idx: 'acct_pkey' },
-      text: `<p>Delete row 2. Nothing is removed: its tuple just gets a <code>t_xmax</code>. A query decides what it can see by comparing <code>t_xmin</code> and <code>t_xmax</code> with its <b>snapshot</b>, the list of transactions that had committed when it started.</p>
+      text: `<p>Delete row 2. Nothing is removed: its tuple just gets a <code>t_xmax</code>. A query decides what it can see by comparing <code>t_xmin</code> and <code>t_xmax</code> with its <b>snapshot</b>, a note of which transactions were finished and which were still running when it started.</p>
 <p>The visibility map now says this page is not "all visible": some snapshots must not see some of its tuples.</p>`,
       sql: `DELETE FROM acct WHERE id = 2;
 SELECT lp, t_xmin, t_xmax, t_ctid FROM heap_page_items(get_raw_page('acct', 0));
@@ -204,7 +204,7 @@ SELECT * FROM pg_visibility_map('acct');` },
     { kind: 'try', title: 'Follow a HOT chain', short: 'HOT chain',
       scene: { type: 'mvcc', rel: 'acct', idx: 'acct_pkey' },
       text: `<p>Start fresh and update one row twice. The index has one entry, still pointing at item 1. A lookup lands there and walks item 1 → 2 → 3 through <code>t_ctid</code>. No index entries were added.</p>
-<p>HOT needs two things: no indexed column changed, and the new version fits on the same page. A lower <b>fillfactor</b> leaves room for it.</p>`,
+<p>HOT needs two things: no indexed column changed (columns that only a BRIN index uses don't count, from version 16), and the new version fits on the same page. A lower <b>fillfactor</b> leaves room for it.</p>`,
       sql: `TRUNCATE acct;
 INSERT INTO acct VALUES (1, 100);
 UPDATE acct SET balance = balance + 1 WHERE id = 1;
@@ -222,8 +222,8 @@ SELECT * FROM pg_visibility_map('acct');` },
     { kind: 'check', title: 'Check yourself', short: 'Check',
       scene: { type: 'mvcc', rel: 'acct', idx: 'acct_pkey' },
       qs: [
-        { q: 'You run UPDATE t SET flag = true on all 1 million rows. Roughly how big is the table afterwards?', o: ['The same size', 'About twice the size', 'Half the size', 'It depends only on the index'], a: 1, why: 'Every row got a new version, and the old versions stay until VACUUM.' },
-        { q: 'Why can\'t an update to an indexed column be HOT?', o: ['HOT only works on small rows', 'The index needs a new entry for the new value', 'HOT is only for DELETE', 'Indexed columns are stored elsewhere'], a: 1, why: 'The index must find the row by its new value.' },
+        { q: 'A table\'s pages are all full. You run UPDATE t SET flag = true on all 1 million rows in one statement. Roughly how big is the table afterwards?', o: ['The same size', 'About twice the size', 'Half the size', 'It depends only on the index'], a: 1, why: 'Every row got a new version, and the old versions stay until VACUUM.' },
+        { q: 'Why can\'t an update to a column with a B-tree index be HOT?', o: ['HOT only works on small rows', 'The index needs a new entry for the new value', 'HOT is only for DELETE', 'Indexed columns are stored elsewhere'], a: 1, why: 'The index must find the row by its new value.' },
         { q: 'After a plain VACUUM, what does a deleted row\'s line pointer become?', o: ['Redirect', 'Dead forever', 'Unused, free to reuse', 'It is removed and the others shift'], a: 2, why: 'Its index entries are removed first, then the slot is marked unused.' }
       ] },
     { kind: 'teach', title: 'Teach it back', short: 'Teach',
@@ -247,14 +247,14 @@ WHERE attrelid = 'docs'::regclass AND attnum > 0;` },
     { kind: 'try', title: 'Three sizes of value', short: 'Three sizes',
       scene: { type: 'toast', rel: 'docs' },
       text: `<p>Insert a short value, a long one that compresses well, and a long one that doesn't (md5 output looks random). Guess which row will be biggest on the heap page.</p>
-<p>The biggest value ends up with the smallest row: only its pointer stays on the page.</p>`,
+<p>The value that doesn't compress ends up with the smallest row: only its pointer stays on the page.</p>`,
       sql: `INSERT INTO docs VALUES (1, repeat('a', 100));
 INSERT INTO docs VALUES (2, repeat('a', 10000));
 INSERT INTO docs SELECT 3, string_agg(md5(g::text), '') FROM generate_series(1, 300) AS g;
 SELECT id, octet_length(body) AS logical_bytes, pg_column_size(body) AS stored_bytes,
        pg_column_compression(body) AS method FROM docs ORDER BY id;
 SELECT lp, lp_len FROM heap_page_items(get_raw_page('docs', 0));`,
-      insight: `This browser's Postgres compresses with <b>lz4</b> by default; version 16 used pglz. lz4 squeezes a few bytes even from md5 text, but not enough to keep it on the page.` },
+      insight: `This browser's Postgres compresses with <b>lz4</b>. A normal server uses pglz by default up to version 18, and lz4 from 19. lz4 squeezes a few bytes even from md5 text, but not enough to keep it on the page.` },
     { kind: 'try', title: 'The chunks', short: 'Chunks',
       scene: { type: 'toast', rel: 'docs' },
       text: `<p>An out-of-line value is cut into <b>chunks</b> of 1996 bytes, so four chunk rows fit on a TOAST page. Each chunk row has a <code>chunk_id</code> (one per value), a <code>chunk_seq</code> and the bytes.</p>
@@ -279,7 +279,7 @@ SELECT chunk_id, count(*) AS chunks FROM toast_chunks('docs') GROUP BY 1 ORDER B
       ] },
     { kind: 'teach', title: 'Teach it back', short: 'Teach',
       scene: { type: 'toast', rel: 'docs' },
-      prompt: 'In under 120 words: why does the biggest value in this lesson have the smallest row on the heap page?' }
+      prompt: 'In under 120 words: why does the 9,600-byte value in this lesson have the smallest row on the heap page?' }
   ]
 },
 {
@@ -369,7 +369,7 @@ SELECT lsn AS page_lsn FROM page_header(get_raw_page('t', 0));`,
     { kind: 'concept', title: 'Checkpoints and crash recovery', short: 'Recovery',
       scene: { type: 'wal', hl: 'redo' },
       text: `<p>A <b>checkpoint</b> writes every dirty buffer to the data files, fsyncs them, and records a <b>redo point</b>. WAL before it is no longer needed for recovery.</p>
-<p>After a crash, Postgres reads the last redo point from <code>pg_control</code> and replays every WAL record from there to the end. A record is applied only if the page's <code>pd_lsn</code> is older, so replaying is safe. Streaming replicas are servers in endless recovery, replaying the primary's WAL.</p>`,
+<p>After a crash, Postgres reads the last redo point from <code>pg_control</code> and replays every WAL record from there to the end. A full-page image is written back first, which repairs a torn page. Any other record is applied only if the page's <code>pd_lsn</code> is older, so replaying is safe. Streaming replicas are servers in endless recovery, replaying the primary's WAL.</p>`,
       sql: `SELECT checkpoint_lsn, redo_lsn, timeline_id FROM pg_control_checkpoint();
 SELECT pg_current_wal_lsn() - (SELECT redo_lsn FROM pg_control_checkpoint()) AS wal_bytes_to_replay;`,
       note: `You can't crash the database inside a browser tab. The PDF's Lesson 7 shows a real crash and its recovery log.` },
@@ -378,7 +378,7 @@ SELECT pg_current_wal_lsn() - (SELECT redo_lsn FROM pg_control_checkpoint()) AS 
       qs: [
         { q: 'At which moment is a committed change first safe against a crash?', o: ['When the page is changed in memory', 'When the WAL flush up to the commit record returns', 'At the next checkpoint', 'When VACUUM runs'], a: 1, why: 'After that flush, recovery can always redo the change.' },
         { q: 'Why does WAL volume jump right after a checkpoint?', o: ['Checkpoints write WAL for every table', 'First changes to each page write full-page images', 'The WAL is compressed less', 'Autovacuum starts'], a: 1, why: 'Each page\'s first change since the checkpoint carries a whole-page copy.' },
-        { q: 'Recovery meets a record for a page that was already written before the crash. What happens?', o: ['The page is corrupted', 'The record is skipped because pd_lsn is already past it', 'Recovery stops', 'The record is applied twice'], a: 1, why: 'pd_lsn tells recovery the change is already there.' }
+        { q: 'Recovery meets an ordinary record, without a full-page image, for a page that was already written before the crash. What happens?', o: ['The page is corrupted', 'The record is skipped because pd_lsn is already past it', 'Recovery stops', 'The record is applied twice'], a: 1, why: 'pd_lsn tells recovery the change is already there.' }
       ] },
     { kind: 'teach', title: 'Teach it back', short: 'Teach',
       scene: { type: 'wal' },
@@ -479,13 +479,14 @@ SHOW wal_block_size;` },
     { kind: 'try', title: 'Data checksums', short: 'Checksums',
       scene: { type: 'page', rel: 'c', blk: 0, hl: 'header' },
       text: `<p>With <b>data checksums</b> on, Postgres stores a 16-bit checksum in each page's <code>pd_checksum</code> when it writes the page, and checks it on every read from the OS. A flipped bit gives a clear error, "page verification failed", instead of a wrong answer.</p>
-<p>They're on by default from PostgreSQL 18. A page that has never been written out still shows 0. Change a row and checkpoint: the page is written, and its checksum appears (shown as a signed number).</p>`,
+<p>They're on by default from PostgreSQL 18. A page that has never been written out still shows 0. Change a row and checkpoint: the page is written, and its checksum appears (shown as a signed number). <code>page_checksum()</code> computes the same number.</p>
+<p>That is how this browser's Postgres behaves. A normal server puts the checksum on a copy of the page and sends that copy to disk, so there the page in memory would still show 0.</p>`,
       sql: `SHOW data_checksums;
 SELECT checksum FROM page_header(get_raw_page('c', 0));
 UPDATE c SET v = 'changed' WHERE id = 1;
 CHECKPOINT;
-SELECT checksum FROM page_header(get_raw_page('c', 0));`,
-      note: `get_raw_page reads the page from shared buffers, where the checksum field holds the value from the last write. The checksum is recomputed each time the page is written out.` },
+SELECT (page_header(get_raw_page('c', 0))).checksum AS in_memory, page_checksum(get_raw_page('c', 0), 0) AS computed;`,
+      note: `get_raw_page reads the page from shared buffers. The checksum is computed again each time the page is written out.` },
     { kind: 'check', title: 'Check yourself', short: 'Check',
       scene: { type: 'layers', hl: 0 },
       qs: [

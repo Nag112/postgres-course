@@ -76,7 +76,7 @@ SELECT p.id, p.name, s.name AS site FROM patients p JOIN sites s ON s.id = p.sit
       insight: `expire_on_commit=False is the usual choice for async web apps: after commit, attribute access would otherwise trigger an implicit reload, which async code can't do.` },
     check([
       { q: 'You call s.add(p) and nothing reaches the database. Why?', o: ['A bug', 'add() only makes p pending; SQL is sent at flush, which happens at commit, before queries (autoflush) or when you call flush()', 'p needs an id', 'The engine is closed'], a: 1, why: 'The unit of work batches changes until a flush.' },
-      { q: 'Within one session, s.get(Patient, 5) twice. How many SELECTs?', o: ['Two', 'One: the identity map returns the same object the second time', 'Zero', 'Depends on the pool'], a: 1, why: 'get() checks the identity map first.' },
+      { q: 'In a new session, p = s.get(Patient, 5) finds a row. While you still hold p, you call s.get(Patient, 5) again. How many SELECTs?', o: ['Two', 'One: the identity map returns the same object the second time', 'Zero', 'Depends on the pool'], a: 1, why: 'get() checks the identity map first.' },
       { q: 'Two asyncio tasks share one AsyncSession. What happens?', o: ['It works, faster', 'They can interleave on one connection and fail; use one session per task', 'It deadlocks Postgres', 'Nothing'], a: 1, why: 'A session (and its connection) is not safe for concurrent use.' },
     ]),
     teach('Explain to a teammate what a SQLAlchemy Session is, using the words unit of work, identity map and the four object states, and why a FastAPI app creates one per request.'),
@@ -102,7 +102,7 @@ SELECT p.id, p.name, s.name AS site FROM patients p JOIN sites s ON s.id = p.sit
       ['SAVEPOINT handling', 'Use begin_nested() around a write that might violate a constraint, such as an insert-if-absent, so one failure doesn\'t throw away the whole unit of work.'],
       ['Context managers', 'with Session(engine) as s, s.begin(): commits at the end of the block, or rolls back if it raised, and always closes. sessionmaker.begin() does both in one.'],
       ['Isolation levels', 'create_engine(..., isolation_level="REPEATABLE READ") for all connections, or connection.execution_options(isolation_level=...) for one. "AUTOCOMMIT" for commands like VACUUM that can\'t run in a transaction.'],
-      ['Integrity errors', 'IntegrityError wraps unique, foreign key and check violations. After one, the session must be rolled back (or the savepoint released) before it can be used again.'],
+      ['Integrity errors', 'IntegrityError wraps unique, foreign key and check violations. After one, the session must be rolled back (or rolled back to the savepoint, which begin_nested() does for you) before it can be used again.'],
       ['with_for_update()', 'Adds FOR UPDATE to the SELECT, row-locking what you loaded until commit: pessimistic locking (Module 30). s.get(..., with_for_update=True) works too.'],
       ['Version counters', '__mapper_args__ = {"version_id_col": version} makes every UPDATE include WHERE version = old and bump it; zero rows matched raises StaleDataError. Optimistic locking for free.'],
       ['Retrying transactions', 'Catch OperationalError with SQLSTATE 40001 or 40P01 (or StaleDataError), roll back, and re-run the whole function that did the unit of work, with a small random delay and a retry limit.'],
@@ -151,8 +151,8 @@ SELECT id, status, version FROM patients WHERE id = 13;` },
       scene: code('jsonb', 'A plain JSONB key change and a nested MutableDict change are both silently lost; a top-level MutableDict change is saved.'),
       text: `<p>The first commit sent no UPDATE at all: "changed attributes: []". Changing a plain JSONB dict in place, or a list nested inside a MutableDict, isn't an assignment, so nothing is flagged. The example <i>flag</i> fixes it with flag_modified().</p>
 <p>Even when it works, the ORM writes the whole document back, which is the lost-update risk from Module 30. Atomic SQL updates only the key:</p>`,
-      sql: `UPDATE patients SET profile = jsonb_set(profile, '{tags}', (profile -> 'tags') || '"vip"') WHERE id = 22 RETURNING profile;`,
-      insight: `In SQLAlchemy: update(Patient).where(Patient.id == 22).values(profile=func.jsonb_set(Patient.profile, '{tags}', ...)) sends that atomic UPDATE without loading the object.` },
+      sql: `UPDATE patients SET profile = jsonb_set(profile, '{tags}', coalesce(profile -> 'tags', '[]') || '"vip"') WHERE id = 22 RETURNING profile;`,
+      insight: `In SQLAlchemy: update(Patient).where(Patient.id == 22).values(profile=func.jsonb_set(Patient.profile, '{tags}', ...)) sends that atomic UPDATE without loading the object. Keep the coalesce: without it, a profile that has no tags would become NULL.` },
     check([
       { q: 'After s.flush(), can another connection see the new row?', o: ['Yes', 'No, it is inside your open transaction until commit', 'Only with READ UNCOMMITTED', 'Only after refresh()'], a: 1, why: 'Flush sends SQL; commit makes it visible.' },
       { q: 'p.profile["lang"] = "hi" on a plain JSONB column, then commit. What happens?', o: ['UPDATE profile', 'Nothing is written: in-place dict changes aren\'t tracked', 'Error', 'The whole row is rewritten'], a: 1, why: 'Use MutableDict, flag_modified, reassignment, or jsonb_set in SQL.' },
@@ -219,10 +219,12 @@ COMMIT;`,
     { kind: 'try', title: 'One session per request in FastAPI', short: 'FastAPI',
       scene: html(FASTAPI),
       text: `<p>The pattern on the left keeps every rule from this phase: one session per request, closed after it; one transaction per unit of work; the row locked while it changes; the event written to an outbox in the same transaction; pre-ping and recycle on the pool.</p>
-<p>The SQL that handler sends, in order:</p>`,
-      sql: `BEGIN;
+<p>The first line only creates the outbox table. The rest is the SQL that handler sends, in order:</p>`,
+      sql: `CREATE TABLE outbox (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, topic text NOT NULL, payload jsonb NOT NULL, sent_at timestamptz);
+BEGIN;
 SELECT id, status, version FROM patients WHERE id = 21 FOR UPDATE;
 UPDATE patients SET status = 'enrolled', version = version + 1 WHERE id = 21 AND version = 1;
+INSERT INTO outbox (topic, payload) VALUES ('patient.enrolled', '{"id": 21}') RETURNING id, topic, payload;
 COMMIT;`,
       insight: `Don't commit in middleware after the response is sent: the client may have been told "ok" for a write that then fails.` },
     check([
