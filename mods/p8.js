@@ -82,8 +82,8 @@ INSERT INTO events SELECT g, now(), 'view' FROM generate_series(1, 50000) g;` + 
       ['Cost limit', 'The budget per round (autovacuum_vacuum_cost_limit, -1 = use vacuum_cost_limit, 200), shared by all running workers. Raising it makes autovacuum faster and more I/O-hungry.'],
       ['Per-table settings', 'ALTER TABLE big SET (autovacuum_vacuum_scale_factor = 0.01, autovacuum_vacuum_cost_limit = 2000). Tune the few hot or huge tables; leave the rest at defaults.'],
       ['Large tables', 'Use small scale factors (or 0 with a fixed threshold), higher cost limits and enough maintenance_work_mem so index cleanup happens in one pass.'],
-      ['Long transactions', 'An old snapshot holds the horizon: autovacuum runs, but can\'t remove what that snapshot might need, so it keeps running and achieving little.'],
-      ['Replication slots', 'A slot whose consumer stopped keeps its xmin (and WAL). Abandoned slots are a top cause of bloat and wraparound scares.'],
+      ['Long transactions', 'An old snapshot, or an open transaction that has written something, holds the horizon: autovacuum runs, but can\'t remove what might still be needed, so it keeps running and achieving little.'],
+      ['Replication slots', 'A slot whose consumer stopped keeps its WAL. It can hold back vacuum too: a logical slot for the system catalogs only (catalog_xmin), a physical slot for all tables if the standby uses hot_standby_feedback (xmin). Drop abandoned slots: they fill the disk and can lead to wraparound.'],
       ['Monitoring progress', 'pg_stat_progress_vacuum shows each running vacuum\'s phase and pages done; pg_stat_user_tables shows last_autovacuum, autovacuum_count and n_dead_tup.'],
     ], data(`SELECT name, setting, unit FROM pg_settings WHERE name LIKE 'autovacuum%' OR name LIKE 'vacuum_cost%' ORDER BY 1`, 'Autovacuum settings')),
     { kind: 'try', title: 'When will autovacuum run on each table?', short: 'Thresholds',
@@ -103,13 +103,14 @@ FROM pg_stat_user_tables s JOIN pg_class c ON c.oid = s.relid WHERE s.schemaname
       sql: `ALTER TABLE events SET (autovacuum_vacuum_scale_factor = 0.01, autovacuum_vacuum_threshold = 1000, autovacuum_analyze_scale_factor = 0.02, autovacuum_vacuum_cost_limit = 2000);
 SELECT relname, reloptions FROM pg_class WHERE oid = 'events'::regclass;` },
     { kind: 'try', title: 'What holds the horizon back', short: 'Horizons',
-      scene: { type: 'timeline', id: 'idle_in_tx', caption: 'A transaction left open in REPEATABLE READ: its backend_xmin pins the cleanup horizon for the whole cluster.' },
-      text: `<p>On a real server, these three queries find everything that can stop autovacuum from removing dead rows: old snapshots, replication slots and prepared transactions.</p>`,
-      sql: `SELECT pid, state, backend_xmin, age(backend_xmin) AS xmin_age FROM pg_stat_activity WHERE backend_xmin IS NOT NULL ORDER BY age(backend_xmin) DESC LIMIT 5;
+      scene: { type: 'timeline', id: 'idle_in_tx', caption: 'A transaction left open in REPEATABLE READ: its backend_xmin pins the cleanup horizon for the whole database.' },
+      text: `<p>On a real server, the first three queries find the usual things that stop autovacuum from removing dead rows: old snapshots and open transactions, replication slots, and prepared transactions.</p>`,
+      sql: `SELECT pid, state, backend_xid, backend_xmin, greatest(age(backend_xid), age(backend_xmin)) AS xid_age
+FROM pg_stat_activity WHERE backend_xid IS NOT NULL OR backend_xmin IS NOT NULL ORDER BY xid_age DESC LIMIT 5;
 SELECT slot_name, active, xmin, catalog_xmin, restart_lsn FROM pg_replication_slots;
 SELECT gid, prepared, age(transaction) AS xid_age FROM pg_prepared_xacts;
 SELECT pid, relid::regclass, phase, heap_blks_total, heap_blks_scanned FROM pg_stat_progress_vacuum;`,
-      insight: `Each of these is empty here. On production, the first one with a large xmin_age is usually your answer to "why is autovacuum running all the time but the table keeps growing?"` },
+      insight: `Here the first query shows only this page's own session, and the others are empty. On production, the first one with a large xid_age is usually your answer to "why is autovacuum running all the time but the table keeps growing?"` },
     check([
       { q: 'Defaults, 50-million-row table. About how many dead rows before autovacuum vacuums it?', o: ['50', 'About 10 million (50 + 0.2 × 50M)', '1 million', '50 million'], a: 1, why: 'The scale factor dominates for big tables; lower it per table.' },
       { q: 'Autovacuum runs on a table constantly, but n_dead_tup stays high. Most likely cause?', o: ['Too many workers', 'Something holds an old xmin: a long transaction, a stale replication slot or a prepared transaction', 'Too much work_mem', 'Indexes'], a: 1, why: 'It can only remove rows older than the horizon.' },
@@ -186,7 +187,7 @@ CREATE INDEX ON appointments (patient_id);
 SELECT pg_stat_statements_reset();`,
   steps: [
     topics([
-      ['pg_stat_statements', 'One row per normalized query (constants replaced by $1): calls, total and mean time, rows, buffers, temp and WAL. The single most useful view for "what is slow".'],
+      ['pg_stat_statements', 'One row per normalized query (constants replaced by $1): calls, total and mean time, rows, buffers, temp and WAL. The single most useful view for "what is slow". To switch it on, add it to shared_preload_libraries, restart the server, and run CREATE EXTENSION pg_stat_statements in the database.'],
       ['pg_stat_activity', 'One row per process: state (active, idle, idle in transaction), query, wait event, when the transaction and query started.'],
       ['pg_stat_user_tables', 'Per table: sequential vs index scans, rows inserted, updated (and HOT), deleted, live and dead tuples, last (auto)vacuum and analyze.'],
       ['pg_stat_user_indexes', 'Per index: idx_scan and tuples read and fetched. The source for finding unused indexes.'],

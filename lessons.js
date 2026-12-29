@@ -124,7 +124,7 @@ INSERT INTO packed VALUES (1, 2, true, true);`,
   steps: [
     { kind: 'concept', title: 'Header, then data', short: 'Header',
       scene: { type: 'tuple', rel: 'people', lp: 1 },
-      text: `<p>A stored row is a <b>tuple</b>. It starts with a fixed <b>tuple header</b>: <code>t_xmin</code> (who inserted it), <code>t_xmax</code> (who deleted it), <code>t_cid</code>, <code>t_ctid</code> (its address, or its newer version's), <code>t_infomask2</code>, <code>t_infomask</code> and <code>t_hoff</code> (where the data starts).</p>
+      text: `<p>A stored row is a <b>tuple</b>. It starts with a fixed <b>tuple header</b>: <code>t_xmin</code> (who inserted it), <code>t_xmax</code> (who deleted, replaced or locked it), <code>t_cid</code>, <code>t_ctid</code> (its address, or its newer version's), <code>t_infomask2</code>, <code>t_infomask</code> and <code>t_hoff</code> (where the data starts).</p>
 <p>That is 23 bytes, rounded to 24 for alignment. Every row pays it. The strip on the left is row 1, byte by byte: 24 header bytes, then id = 1 as <code>01 00 00 00</code>, then "Asha".</p>`,
       sql: `SELECT lp, lp_len, t_xmin, t_xmax, t_ctid, t_infomask2, t_infomask, t_hoff, t_bits, t_data
 FROM heap_page_items(get_raw_page('people', 0));`,

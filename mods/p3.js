@@ -59,15 +59,15 @@ INSERT INTO acct SELECT g, 100 FROM generate_series(1, 1000) g;`,
     topics([
       ['MVCC', 'Instead of locking a row while it is read, Postgres keeps several versions of it. Each transaction sees the versions that were committed when its snapshot was taken.'],
       ['Transaction IDs', 'Each transaction that writes gets a 32-bit xid, in order. Read-only transactions don\'t need one. xids wrap around after about 4 billion, which is why VACUUM must freeze old rows (Module 34).'],
-      ['xmin and xmax', 'Every tuple records the xid that created it (xmin) and the xid that deleted or replaced it (xmax, 0 if none).'],
-      ['Tuple visibility', 'A tuple is visible to you if its xmin committed before your snapshot and its xmax is empty, aborted, or not yet committed in your snapshot.'],
+      ['xmin and xmax', 'Every tuple records the xid that created it (xmin) and the xid that deleted or replaced it (xmax). xmax is 0 in a new row. A live row can have one too, from a row lock or a delete that was rolled back.'],
+      ['Tuple visibility', 'A tuple is visible to you if its xmin committed before your snapshot and its xmax is empty, only a row lock, aborted, or not yet committed in your snapshot.'],
       ['Snapshots', 'A snapshot records which xids were finished at a moment: xmin (all older are done), xmax (all at or above haven\'t started) and the list in between still running. READ COMMITTED takes one per statement, REPEATABLE READ one per transaction.'],
       ['Live and dead tuples', 'A live tuple is visible to someone now or later. A dead tuple is no longer visible to any running or future transaction, and VACUUM or page pruning (Module 14) can reclaim its space.'],
       ['Why UPDATE makes a new version', 'Readers with an older snapshot may still need the old values, so UPDATE writes a whole new tuple and sets xmax on the old one. An update is an insert plus a delete.'],
       ['Why DELETE doesn\'t remove the row', 'DELETE only sets xmax. Other transactions may still see the row, and a rollback must be able to undo it, so the bytes stay until a later cleanup.'],
       ['Readers vs writers', 'Readers never block writers and writers never block readers. Two writers to the same row do wait for each other (Module 29).'],
       ['Visibility horizon', 'The oldest xmin of any running snapshot. Tuples deleted after it might still be needed by someone, so VACUUM must keep them.'],
-      ['Long-running transactions', 'One transaction open for an hour holds the horizon back for the whole database, so dead tuples pile up everywhere and tables bloat.'],
+      ['Long-running transactions', 'A transaction that has written something, or that keeps a snapshot (REPEATABLE READ, or a query still running), holds the horizon back for the whole database until it ends. Dead tuples pile up and tables bloat. A READ COMMITTED transaction that has only read holds nothing back between its statements.'],
     ], { type: 'timeline', id: 'nonrepeatable', caption: 'Two sessions on a real Postgres. In READ COMMITTED, A sees B\'s committed change; in REPEATABLE READ it keeps seeing its first snapshot.' }),
     { kind: 'try', title: 'Your xid and your snapshot', short: 'Snapshots',
       scene: data(`SELECT pg_current_snapshot() AS snapshot_now`, 'pg_current_snapshot(): xmin:xmax:running xids'),
@@ -92,12 +92,12 @@ SELECT n_live_tup, n_dead_tup, pg_relation_size('acct') / 8192 AS pages FROM pg_
     { kind: 'try', title: 'A long transaction holds back cleanup', short: 'Horizon',
       scene: { type: 'timeline', id: 'horizon', caption: 'A real Postgres: session A holds a REPEATABLE READ snapshot while B updates 1,000 rows and runs VACUUM VERBOSE twice.' },
       text: `<p>Read the timeline. While A's snapshot is open, B's VACUUM reports "1000 are dead but not yet removable": A might still need the old versions. Once A commits, the same VACUUM removes them.</p>
-<p>The same happens with a session left "idle in transaction", an abandoned replication slot or a forgotten prepared transaction. Find them with this query on a real server:</p>`,
-      sql: `SELECT pid, state, now() - xact_start AS open_for, backend_xmin, left(query, 40) AS last_query
+<p>The same happens with a session that wrote something and was left "idle in transaction", an abandoned replication slot or a forgotten prepared transaction. This query finds the sessions on a real server; Module 35 also looks for slots and prepared transactions.</p>`,
+      sql: `SELECT pid, state, now() - xact_start AS open_for, backend_xid, backend_xmin, left(query, 40) AS last_query
 FROM pg_stat_activity
-WHERE backend_xmin IS NOT NULL
-ORDER BY age(backend_xmin) DESC;`,
-      insight: `Set idle_in_transaction_session_timeout (for example to 5 minutes) so a forgotten open transaction is ended for you.` },
+WHERE backend_xid IS NOT NULL OR backend_xmin IS NOT NULL
+ORDER BY greatest(age(backend_xid), age(backend_xmin)) DESC;`,
+      insight: `Look at both columns: a session that has written and now sits idle has a backend_xid but no backend_xmin. Set idle_in_transaction_session_timeout (for example to 5 minutes) so a forgotten open transaction is ended for you.` },
     check([
       { q: 'An UPDATE changes one column of a 200-byte row. How much new tuple data is written?', o: ['Just the column', 'A whole new tuple of about 200 bytes', 'Nothing until COMMIT', 'Only WAL'], a: 1, why: 'MVCC never edits a tuple in place; the new version is a full copy.' },
       { q: 'VACUUM says "dead but not yet removable". The most likely cause?', o: ['The table is too big', 'An older snapshot is still open somewhere in the database', 'autovacuum is off', 'The disk is full'], a: 1, why: 'Dead tuples newer than the oldest running snapshot\'s horizon must be kept.' },
