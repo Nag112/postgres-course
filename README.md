@@ -1,6 +1,6 @@
 # Postgres from the disk up
 
-A free, interactive PostgreSQL course: 50 modules in 11 phases, from SQL foundations to storage internals, indexing, the query planner, MVCC and locking, vacuum, replication and production practice.
+A free, interactive PostgreSQL course: 60 modules in 12 phases, from SQL foundations to storage internals, indexing, the query planner, MVCC and locking, vacuum, replication, production practice and ten concepts for senior engineers, such as tail latency, backpressure, idempotency keys and the outbox pattern.
 
 **Start here: https://nag112.github.io/postgres-course/**
 
