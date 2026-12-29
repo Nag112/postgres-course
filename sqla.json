@@ -1,0 +1,279 @@
+{
+ "prelude": "from sqlalchemy import create_engine, select, ForeignKey, String, Integer, event, inspect\nfrom sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, Session, selectinload, joinedload\nfrom sqlalchemy.dialects.postgresql import JSONB\nfrom sqlalchemy.ext.mutable import MutableDict\n\nengine = create_engine(\"postgresql+psycopg://pglab@/two?host=/tmp\", echo=False)\n\nclass Base(DeclarativeBase): pass\n\nclass Site(Base):\n    __tablename__ = \"sites\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n    name: Mapped[str] = mapped_column(String(50))\n    patients: Mapped[list[\"Patient\"]] = relationship(back_populates=\"site\")\n\nclass Patient(Base):\n    __tablename__ = \"patients\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n    name: Mapped[str] = mapped_column(String(50))\n    status: Mapped[str] = mapped_column(String(20), default=\"new\")\n    site_id: Mapped[int] = mapped_column(ForeignKey(\"sites.id\"))\n    site: Mapped[Site] = relationship(back_populates=\"patients\")\n    profile: Mapped[dict] = mapped_column(MutableDict.as_mutable(JSONB), default=dict)\n    raw: Mapped[dict] = mapped_column(JSONB, default=dict)\n    version: Mapped[int] = mapped_column(Integer, nullable=False)\n    __mapper_args__ = {\"version_id_col\": version}",
+ "ex": {
+  "states": {
+   "code": "p = Patient(id=99, name=\"Ravi\", site_id=1)\nprint(\"1\", inspect(p).transient and \"transient\")\nwith Session(engine) as s:\n    s.add(p);   print(\"2\", inspect(p).pending and \"pending\")\n    s.flush();  print(\"3\", inspect(p).persistent and \"persistent\")\n    s.rollback()\nprint(\"4\", inspect(p).transient and \"transient again after rollback\")",
+   "sql": [
+    "BEGIN (implicit)",
+    "INSERT INTO patients (id, name, status, site_id, profile, raw, version) VALUES (%(id)s::INTEGER, %(name)s::VARCHAR, %(status)s::VARCHAR, %(site_id)s::INTEGER, %(profile)s::JSONB, %(raw)s::JSONB, %(version)s::INTEGER)",
+    "ROLLBACK"
+   ],
+   "printed": "1 transient\n2 pending\n3 persistent\n4 transient again after rollback"
+  },
+  "flush_commit": {
+   "code": "with Session(engine) as s:\n    s.add(Patient(id=50, name=\"Meera\", site_id=1))\n    print(\"-- query triggers autoflush:\")\n    n = s.scalar(select(Patient.id).where(Patient.name == \"Meera\"))\n    print(\"found\", n, \"but nothing is committed yet\")\n    s.rollback()\n    print(\"after rollback:\", s.get(Patient, 50))",
+   "sql": [
+    "BEGIN (implicit)",
+    "INSERT INTO patients (id, name, status, site_id, profile, raw, version) VALUES (%(id)s::INTEGER, %(name)s::VARCHAR, %(status)s::VARCHAR, %(site_id)s::INTEGER, %(profile)s::JSONB, %(raw)s::JSONB, %(version)s::INTEGER)",
+    "SELECT patients.id \nFROM patients \nWHERE patients.name = %(name_1)s::VARCHAR",
+    "ROLLBACK",
+    "BEGIN (implicit)",
+    "SELECT patients.id AS patients_id, patients.name AS patients_name, patients.status AS patients_status, patients.site_id AS patients_site_id, patients.profile AS patients_profile, patients.raw AS patients_raw, patients.version AS patients_version \nFROM patients \nWHERE patients.id = %(pk_1)s::INTEGER",
+    "ROLLBACK"
+   ],
+   "printed": "-- query triggers autoflush:\nfound 50 but nothing is committed yet\nafter rollback: None"
+  },
+  "expire": {
+   "code": "with Session(engine) as s:\n    p = s.get(Patient, 11)\n    p.status = \"screened\"\n    s.commit()\n    print(\"-- after commit, reading p.status loads the row again:\")\n    print(p.status)",
+   "sql": [
+    "BEGIN (implicit)",
+    "SELECT patients.id AS patients_id, patients.name AS patients_name, patients.status AS patients_status, patients.site_id AS patients_site_id, patients.profile AS patients_profile, patients.raw AS patients_raw, patients.version AS patients_version \nFROM patients \nWHERE patients.id = %(pk_1)s::INTEGER",
+    "UPDATE patients SET status=%(status)s::VARCHAR, version=%(version)s::INTEGER WHERE patients.id = %(patients_id)s::INTEGER AND patients.version = %(patients_version)s::INTEGER",
+    "COMMIT",
+    "BEGIN (implicit)",
+    "SELECT patients.id AS patients_id, patients.name AS patients_name, patients.status AS patients_status, patients.site_id AS patients_site_id, patients.profile AS patients_profile, patients.raw AS patients_raw, patients.version AS patients_version \nFROM patients \nWHERE patients.id = %(pk_1)s::INTEGER",
+    "ROLLBACK"
+   ],
+   "printed": "-- after commit, reading p.status loads the row again:\nscreened"
+  },
+  "identity": {
+   "code": "with Session(engine) as s:\n    a = s.get(Patient, 12)\n    b = s.get(Patient, 12)\n    c = s.scalars(select(Patient).where(Patient.id == 12)).one()\n    print(\"same object:\", a is b is c)",
+   "sql": [
+    "BEGIN (implicit)",
+    "SELECT patients.id AS patients_id, patients.name AS patients_name, patients.status AS patients_status, patients.site_id AS patients_site_id, patients.profile AS patients_profile, patients.raw AS patients_raw, patients.version AS patients_version \nFROM patients \nWHERE patients.id = %(pk_1)s::INTEGER",
+    "SELECT patients.id, patients.name, patients.status, patients.site_id, patients.profile, patients.raw, patients.version \nFROM patients \nWHERE patients.id = %(id_1)s::INTEGER",
+    "ROLLBACK"
+   ],
+   "printed": "same object: True"
+  },
+  "nplus1": {
+   "code": "with Session(engine) as s:\n    for site in s.scalars(select(Site)):\n        print(site.name, len(site.patients))",
+   "sql": [
+    "BEGIN (implicit)",
+    "SELECT sites.id, sites.name \nFROM sites",
+    "SELECT patients.id AS patients_id, patients.name AS patients_name, patients.status AS patients_status, patients.site_id AS patients_site_id, patients.profile AS patients_profile, patients.raw AS patients_raw, patients.version AS patients_version \nFROM patients \nWHERE %(param_1)s::INTEGER = patients.site_id",
+    "SELECT patients.id AS patients_id, patients.name AS patients_name, patients.status AS patients_status, patients.site_id AS patients_site_id, patients.profile AS patients_profile, patients.raw AS patients_raw, patients.version AS patients_version \nFROM patients \nWHERE %(param_1)s::INTEGER = patients.site_id",
+    "SELECT patients.id AS patients_id, patients.name AS patients_name, patients.status AS patients_status, patients.site_id AS patients_site_id, patients.profile AS patients_profile, patients.raw AS patients_raw, patients.version AS patients_version \nFROM patients \nWHERE %(param_1)s::INTEGER = patients.site_id",
+    "ROLLBACK"
+   ],
+   "printed": "Site 1 3\nSite 2 3\nSite 3 3"
+  },
+  "selectin": {
+   "code": "with Session(engine) as s:\n    for site in s.scalars(select(Site).options(selectinload(Site.patients))):\n        print(site.name, len(site.patients))",
+   "sql": [
+    "BEGIN (implicit)",
+    "SELECT sites.id, sites.name \nFROM sites",
+    "SELECT patients.site_id AS patients_site_id, patients.id AS patients_id, patients.name AS patients_name, patients.status AS patients_status, patients.profile AS patients_profile, patients.raw AS patients_raw, patients.version AS patients_version \nFROM patients \nWHERE patients.site_id IN (%(primary_keys_1)s::INTEGER, %(primary_keys_2)s::INTEGER, %(primary_keys_3)s::INTEGER)",
+    "ROLLBACK"
+   ],
+   "printed": "Site 1 3\nSite 2 3\nSite 3 3"
+  },
+  "joined": {
+   "code": "with Session(engine) as s:\n    for site in s.scalars(select(Site).options(joinedload(Site.patients))).unique():\n        print(site.name, len(site.patients))",
+   "sql": [
+    "BEGIN (implicit)",
+    "SELECT sites.id, sites.name, patients_1.id AS id_1, patients_1.name AS name_1, patients_1.status, patients_1.site_id, patients_1.profile, patients_1.raw, patients_1.version \nFROM sites LEFT OUTER JOIN patients AS patients_1 ON sites.id = patients_1.site_id",
+    "ROLLBACK"
+   ],
+   "printed": "Site 1 3\nSite 2 3\nSite 3 3"
+  },
+  "forupdate": {
+   "code": "with Session(engine) as s, s.begin():\n    p = s.scalars(select(Patient).where(Patient.id == 13).with_for_update()).one()\n    p.status = \"enrolled\"",
+   "sql": [
+    "BEGIN (implicit)",
+    "SELECT patients.id, patients.name, patients.status, patients.site_id, patients.profile, patients.raw, patients.version \nFROM patients \nWHERE patients.id = %(id_1)s::INTEGER FOR UPDATE",
+    "UPDATE patients SET status=%(status)s::VARCHAR, version=%(version)s::INTEGER WHERE patients.id = %(patients_id)s::INTEGER AND patients.version = %(patients_version)s::INTEGER",
+    "COMMIT"
+   ],
+   "printed": ""
+  },
+  "version": {
+   "code": "from sqlalchemy.orm.exc import StaleDataError\ns1, s2 = Session(engine), Session(engine)\na = s1.get(Patient, 21); b = s2.get(Patient, 21)\na.status = \"screened\"; s1.commit()\nb.status = \"withdrawn\"\ntry:\n    s2.commit()\nexcept StaleDataError as e:\n    print(\"StaleDataError:\", e)\n    s2.rollback()",
+   "sql": [
+    "BEGIN (implicit)",
+    "SELECT patients.id AS patients_id, patients.name AS patients_name, patients.status AS patients_status, patients.site_id AS patients_site_id, patients.profile AS patients_profile, patients.raw AS patients_raw, patients.version AS patients_version \nFROM patients \nWHERE patients.id = %(pk_1)s::INTEGER",
+    "BEGIN (implicit)",
+    "SELECT patients.id AS patients_id, patients.name AS patients_name, patients.status AS patients_status, patients.site_id AS patients_site_id, patients.profile AS patients_profile, patients.raw AS patients_raw, patients.version AS patients_version \nFROM patients \nWHERE patients.id = %(pk_1)s::INTEGER",
+    "UPDATE patients SET status=%(status)s::VARCHAR, version=%(version)s::INTEGER WHERE patients.id = %(patients_id)s::INTEGER AND patients.version = %(patients_version)s::INTEGER",
+    "COMMIT",
+    "UPDATE patients SET status=%(status)s::VARCHAR, version=%(version)s::INTEGER WHERE patients.id = %(patients_id)s::INTEGER AND patients.version = %(patients_version)s::INTEGER",
+    "ROLLBACK"
+   ],
+   "printed": "StaleDataError: UPDATE statement on table 'patients' expected to update 1 row(s); 0 were matched."
+  },
+  "jsonb": {
+   "code": "with Session(engine) as s:\n    p = s.get(Patient, 22)\n    p.raw[\"lang\"] = \"hi\"            # plain JSONB column: the change is not noticed\n    p.profile[\"tags\"].append(\"vip\") # MutableDict, but a nested change: not noticed\n    print(\"changed attributes:\", [a.key for a in inspect(p).attrs if a.history.has_changes()])\n    s.commit()\nwith Session(engine) as s:\n    p = s.get(Patient, 22)\n    print(\"saved raw:\", p.raw, \"| saved profile:\", p.profile)\n    p.profile[\"lang\"] = \"hi\"        # MutableDict, top-level key: noticed\n    print(\"changed attributes:\", [a.key for a in inspect(p).attrs if a.history.has_changes()])\n    s.commit()",
+   "sql": [
+    "BEGIN (implicit)",
+    "SELECT patients.id AS patients_id, patients.name AS patients_name, patients.status AS patients_status, patients.site_id AS patients_site_id, patients.profile AS patients_profile, patients.raw AS patients_raw, patients.version AS patients_version \nFROM patients \nWHERE patients.id = %(pk_1)s::INTEGER",
+    "COMMIT",
+    "BEGIN (implicit)",
+    "SELECT patients.id AS patients_id, patients.name AS patients_name, patients.status AS patients_status, patients.site_id AS patients_site_id, patients.profile AS patients_profile, patients.raw AS patients_raw, patients.version AS patients_version \nFROM patients \nWHERE patients.id = %(pk_1)s::INTEGER",
+    "UPDATE patients SET profile=%(profile)s::JSONB, version=%(version)s::INTEGER WHERE patients.id = %(patients_id)s::INTEGER AND patients.version = %(patients_version)s::INTEGER",
+    "COMMIT"
+   ],
+   "printed": "changed attributes: []\nsaved raw: {} | saved profile: {'lang': 'en', 'tags': []}\nchanged attributes: ['profile']"
+  },
+  "flag": {
+   "code": "from sqlalchemy.orm.attributes import flag_modified\nwith Session(engine) as s:\n    p = s.get(Patient, 23)\n    p.raw[\"lang\"] = \"ta\"\n    flag_modified(p, \"raw\")\n    s.commit()",
+   "sql": [
+    "BEGIN (implicit)",
+    "SELECT patients.id AS patients_id, patients.name AS patients_name, patients.status AS patients_status, patients.site_id AS patients_site_id, patients.profile AS patients_profile, patients.raw AS patients_raw, patients.version AS patients_version \nFROM patients \nWHERE patients.id = %(pk_1)s::INTEGER",
+    "UPDATE patients SET raw=%(raw)s::JSONB, version=%(version)s::INTEGER WHERE patients.id = %(patients_id)s::INTEGER AND patients.version = %(patients_version)s::INTEGER",
+    "COMMIT"
+   ],
+   "printed": ""
+  },
+  "savepoint": {
+   "code": "from sqlalchemy.exc import IntegrityError\nwith Session(engine) as s:\n    s.add(Patient(id=60, name=\"Kiran\", site_id=1))\n    try:\n        with s.begin_nested():\n            s.add(Patient(id=11, name=\"Duplicate\", site_id=1))\n    except IntegrityError as e:\n        print(\"IntegrityError:\", e.orig.diag.message_primary)\n    s.commit()\n    print(\"Kiran kept:\", s.get(Patient, 60) is not None)",
+   "sql": [
+    "BEGIN (implicit)",
+    "INSERT INTO patients (id, name, status, site_id, profile, raw, version) VALUES (%(id)s::INTEGER, %(name)s::VARCHAR, %(status)s::VARCHAR, %(site_id)s::INTEGER, %(profile)s::JSONB, %(raw)s::JSONB, %(version)s::INTEGER)",
+    "SAVEPOINT sa_savepoint_1",
+    "INSERT INTO patients (id, name, status, site_id, profile, raw, version) VALUES (%(id)s::INTEGER, %(name)s::VARCHAR, %(status)s::VARCHAR, %(site_id)s::INTEGER, %(profile)s::JSONB, %(raw)s::JSONB, %(version)s::INTEGER)",
+    "ROLLBACK TO SAVEPOINT sa_savepoint_1",
+    "COMMIT",
+    "BEGIN (implicit)",
+    "SELECT patients.id AS patients_id, patients.name AS patients_name, patients.status AS patients_status, patients.site_id AS patients_site_id, patients.profile AS patients_profile, patients.raw AS patients_raw, patients.version AS patients_version \nFROM patients \nWHERE patients.id = %(pk_1)s::INTEGER",
+    "ROLLBACK"
+   ],
+   "printed": "IntegrityError: duplicate key value violates unique constraint \"patients_pkey\"\nKiran kept: True"
+  },
+  "bulk": {
+   "code": "from sqlalchemy import insert\nwith Session(engine) as s:\n    s.execute(insert(Patient), [{\"id\": 100 + i, \"name\": f\"B{i}\", \"site_id\": 2, \"version\": 1} for i in range(500)])\n    s.commit()",
+   "sql": [
+    "BEGIN (implicit)",
+    "INSERT INTO patients (id, name, status, site_id, profile, raw, version) VALUES (%(id)s::INTEGER, %(name)s::VARCHAR, %(status)s::VARCHAR, %(site_id)s::INTEGER, %(profile)s::JSONB, %(raw)s::JSONB, %(version)s::INTEGER)",
+    "COMMIT"
+   ],
+   "printed": ""
+  },
+  "pool": {
+   "code": "eng = create_engine(\"postgresql+psycopg://pglab@/two?host=/tmp\", pool_size=2, max_overflow=1, pool_timeout=1, pool_pre_ping=True, pool_recycle=1800)\nc1 = eng.connect(); c2 = eng.connect(); c3 = eng.connect()\nprint(eng.pool.status())\ntry:\n    eng.connect()\nexcept Exception as e:\n    print(type(e).__name__ + \":\", str(e).split(\"(\")[0].strip())\nfor c in (c1, c2, c3): c.close()\nprint(eng.pool.status())",
+   "sql": [],
+   "printed": "Pool size: 2  Connections in pool: 0 Current Overflow: 1 Current Checked out connections: 3\nTimeoutError: QueuePool limit of size 2 overflow 1 reached, connection timed out, timeout 1.00\nPool size: 2  Connections in pool: 2 Current Overflow: 0 Current Checked out connections: 0"
+  },
+  "core": {
+   "code": "from sqlalchemy import Table, MetaData, text\nwith engine.connect() as conn:\n    rows = conn.execute(select(Patient.__table__.c.id, Patient.__table__.c.name).where(Patient.__table__.c.site_id == 2)).all()\n    print(\"Core select:\", rows[:2])\n    print(\"Raw text:\", conn.execute(text(\"SELECT count(*) FROM patients WHERE site_id = :s\"), {\"s\": 2}).scalar())\nwith Session(engine) as s:\n    print(\"ORM select:\", [p.name for p in s.scalars(select(Patient).where(Patient.site_id == 2))][:2])",
+   "sql": [
+    "BEGIN (implicit)",
+    "SELECT patients.id, patients.name \nFROM patients \nWHERE patients.site_id = %(site_id_1)s::INTEGER",
+    "SELECT count(*) FROM patients WHERE site_id = %(s)s",
+    "ROLLBACK",
+    "BEGIN (implicit)",
+    "SELECT patients.id, patients.name, patients.status, patients.site_id, patients.profile, patients.raw, patients.version \nFROM patients \nWHERE patients.site_id = %(site_id_1)s::INTEGER",
+    "ROLLBACK"
+   ],
+   "printed": "Core select: [(21, 'P21'), (22, 'P22')]\nRaw text: 503\nORM select: ['P21', 'P22']"
+  },
+  "refresh": {
+   "code": "with Session(engine) as s:\n    p = s.get(Patient, 31)\n    with engine.begin() as other:          # another connection changes the row\n        other.exec_driver_sql(\"UPDATE patients SET status = 'changed elsewhere', version = version + 1 WHERE id = 31\")\n    print(\"stale in identity map:\", p.status)\n    s.refresh(p)\n    print(\"after refresh:\", p.status)",
+   "sql": [
+    "BEGIN (implicit)",
+    "SELECT patients.id AS patients_id, patients.name AS patients_name, patients.status AS patients_status, patients.site_id AS patients_site_id, patients.profile AS patients_profile, patients.raw AS patients_raw, patients.version AS patients_version \nFROM patients \nWHERE patients.id = %(pk_1)s::INTEGER",
+    "BEGIN (implicit)",
+    "UPDATE patients SET status = 'changed elsewhere', version = version + 1 WHERE id = 31",
+    "COMMIT",
+    "SELECT patients.id, patients.name, patients.status, patients.site_id, patients.profile, patients.raw, patients.version \nFROM patients \nWHERE patients.id = %(pk_1)s::INTEGER",
+    "ROLLBACK"
+   ],
+   "printed": "stale in identity map: new\nafter refresh: changed elsewhere"
+  },
+  "isolation": {
+   "code": "eng = create_engine(\"postgresql+psycopg://pglab@/two?host=/tmp\", isolation_level=\"REPEATABLE READ\")\nwith eng.connect() as conn:\n    print(conn.exec_driver_sql(\"SHOW transaction_isolation\").scalar())\nwith engine.connect().execution_options(isolation_level=\"SERIALIZABLE\") as conn:\n    print(conn.exec_driver_sql(\"SHOW transaction_isolation\").scalar())\nwith engine.connect().execution_options(isolation_level=\"AUTOCOMMIT\") as conn:\n    conn.exec_driver_sql(\"VACUUM patients\")\n    print(\"VACUUM ran in autocommit mode\")",
+   "sql": [
+    "BEGIN (implicit)",
+    "SHOW transaction_isolation",
+    "ROLLBACK",
+    "BEGIN (implicit)",
+    "SHOW transaction_isolation",
+    "ROLLBACK",
+    "BEGIN (implicit; DBAPI should not BEGIN due to autocommit mode)",
+    "VACUUM patients",
+    "ROLLBACK using DBAPI connection.rollback(), DBAPI should ignore due to autocommit mode"
+   ],
+   "printed": "repeatable read\nserializable\nVACUUM ran in autocommit mode"
+  },
+  "retry": {
+   "code": "import time, random\nfrom sqlalchemy.exc import OperationalError\nfrom sqlalchemy.orm import sessionmaker\nSessionRR = sessionmaker(engine.execution_options(isolation_level=\"REPEATABLE READ\"))\n\ndef transfer_once():\n    with SessionRR.begin() as s:\n        p = s.get(Patient, 32)\n        with engine.begin() as other:   # a concurrent writer sneaks in, once\n            if not getattr(transfer_once, \"done\", False):\n                transfer_once.done = True\n                other.exec_driver_sql(\"UPDATE patients SET status = 'x', version = version + 1 WHERE id = 32\")\n        p.status = \"enrolled\"\n\nfor attempt in range(1, 4):\n    try:\n        transfer_once(); print(\"committed on attempt\", attempt); break\n    except OperationalError as e:\n        print(\"attempt\", attempt, \"failed:\", e.orig.sqlstate, type(e.orig).__name__)\n        time.sleep(random.uniform(0.01, 0.05))",
+   "sql": [
+    "BEGIN (implicit)",
+    "SELECT patients.id AS patients_id, patients.name AS patients_name, patients.status AS patients_status, patients.site_id AS patients_site_id, patients.profile AS patients_profile, patients.raw AS patients_raw, patients.version AS patients_version \nFROM patients \nWHERE patients.id = %(pk_1)s::INTEGER",
+    "BEGIN (implicit)",
+    "UPDATE patients SET status = 'x', version = version + 1 WHERE id = 32",
+    "COMMIT",
+    "UPDATE patients SET status=%(status)s::VARCHAR, version=%(version)s::INTEGER WHERE patients.id = %(patients_id)s::INTEGER AND patients.version = %(patients_version)s::INTEGER",
+    "ROLLBACK",
+    "BEGIN (implicit)",
+    "SELECT patients.id AS patients_id, patients.name AS patients_name, patients.status AS patients_status, patients.site_id AS patients_site_id, patients.profile AS patients_profile, patients.raw AS patients_raw, patients.version AS patients_version \nFROM patients \nWHERE patients.id = %(pk_1)s::INTEGER",
+    "BEGIN (implicit)",
+    "COMMIT",
+    "UPDATE patients SET status=%(status)s::VARCHAR, version=%(version)s::INTEGER WHERE patients.id = %(patients_id)s::INTEGER AND patients.version = %(patients_version)s::INTEGER",
+    "COMMIT"
+   ],
+   "printed": "attempt 1 failed: 40001 SerializationFailure\ncommitted on attempt 2"
+  },
+  "stream": {
+   "code": "with Session(engine) as s:\n    result = s.execute(select(Patient).execution_options(yield_per=200))\n    n = 0\n    for partition in result.partitions():\n        n += len(partition)\n    print(\"streamed\", n, \"patients in chunks of 200 over a server-side cursor\")",
+   "sql": [
+    "BEGIN (implicit)",
+    "SELECT patients.id, patients.name, patients.status, patients.site_id, patients.profile, patients.raw, patients.version \nFROM patients",
+    "ROLLBACK"
+   ],
+   "printed": "streamed 510 patients in chunks of 200 over a server-side cursor"
+  },
+  "async": {
+   "code": "import asyncio\nfrom sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker\naeng = create_async_engine(\"postgresql+psycopg://pglab@/two?host=/tmp\")\nmake = async_sessionmaker(aeng, expire_on_commit=False)\n\nasync def count_site(site):\n    async with make() as s:            # one AsyncSession per task, never shared\n        return site, await s.scalar(select(func.count()).select_from(Patient).where(Patient.site_id == site))\n\nasync def main():\n    print(sorted(await asyncio.gather(*(count_site(i) for i in (1, 2, 3)))))\n    await aeng.dispose()\nfrom sqlalchemy import func\nasyncio.run(main())",
+   "sql": [
+    "BEGIN (implicit)",
+    "SELECT count(*) AS count_1 \nFROM patients \nWHERE patients.site_id = %(site_id_1)s::INTEGER",
+    "BEGIN (implicit)",
+    "SELECT count(*) AS count_1 \nFROM patients \nWHERE patients.site_id = %(site_id_1)s::INTEGER",
+    "BEGIN (implicit)",
+    "SELECT count(*) AS count_1 \nFROM patients \nWHERE patients.site_id = %(site_id_1)s::INTEGER",
+    "ROLLBACK",
+    "ROLLBACK",
+    "ROLLBACK"
+   ],
+   "printed": "[(1, 4), (2, 503), (3, 3)]"
+  },
+  "leak": {
+   "code": "eng = create_engine(\"postgresql+psycopg://pglab@/two?host=/tmp\", pool_size=2, max_overflow=0, pool_timeout=1)\nleaked = Session(eng); leaked.execute(select(1))          # session never closed: holds a connection\nleaked2 = Session(eng); leaked2.execute(select(1))\nprint(eng.pool.status())\ntry:\n    with Session(eng) as s: s.execute(select(1))\nexcept Exception as e:\n    print(type(e).__name__ + \":\", str(e).split(\"(\")[0].strip())\nleaked.close(); leaked2.close()\nprint(eng.pool.status())",
+   "sql": [
+    "BEGIN (implicit)",
+    "SELECT 1",
+    "BEGIN (implicit)",
+    "SELECT 1",
+    "ROLLBACK",
+    "ROLLBACK"
+   ],
+   "printed": "Pool size: 2  Connections in pool: 0 Current Overflow: 0 Current Checked out connections: 2\nTimeoutError: QueuePool limit of size 2 overflow 0 reached, connection timed out, timeout 1.00\nPool size: 2  Connections in pool: 2 Current Overflow: 0 Current Checked out connections: 0"
+  },
+  "premature": {
+   "code": "def add_patient(s, pid):          # a helper that commits on its own: premature commit\n    s.add(Patient(id=pid, name=\"Helper\", site_id=1)); s.commit()\n\nwith Session(engine) as s:\n    add_patient(s, 70)\n    try:\n        s.add(Patient(id=71, name=\"Second\", site_id=999))  # bad site id: fails at flush\n        s.commit()\n    except Exception as e:\n        s.rollback(); print(\"second write failed:\", type(e).__name__)\n    print(\"first write still there:\", s.get(Patient, 70) is not None)",
+   "sql": [
+    "BEGIN (implicit)",
+    "INSERT INTO patients (id, name, status, site_id, profile, raw, version) VALUES (%(id)s::INTEGER, %(name)s::VARCHAR, %(status)s::VARCHAR, %(site_id)s::INTEGER, %(profile)s::JSONB, %(raw)s::JSONB, %(version)s::INTEGER)",
+    "COMMIT",
+    "BEGIN (implicit)",
+    "INSERT INTO patients (id, name, status, site_id, profile, raw, version) VALUES (%(id)s::INTEGER, %(name)s::VARCHAR, %(status)s::VARCHAR, %(site_id)s::INTEGER, %(profile)s::JSONB, %(raw)s::JSONB, %(version)s::INTEGER)",
+    "ROLLBACK",
+    "BEGIN (implicit)",
+    "SELECT patients.id AS patients_id, patients.name AS patients_name, patients.status AS patients_status, patients.site_id AS patients_site_id, patients.profile AS patients_profile, patients.raw AS patients_raw, patients.version AS patients_version \nFROM patients \nWHERE patients.id = %(pk_1)s::INTEGER",
+    "ROLLBACK"
+   ],
+   "printed": "second write failed: IntegrityError\nfirst write still there: True"
+  },
+  "unit": {
+   "code": "with Session(engine) as s, s.begin():      # one unit of work: both writes or neither\n    site = s.get(Site, 3)\n    site.name = \"Site 3 (renamed)\"\n    s.add(Patient(id=72, name=\"Unit\", site=site))\n    print(\"dirty:\", [type(o).__name__ for o in s.dirty], \"| new:\", [type(o).__name__ for o in s.new])",
+   "sql": [
+    "BEGIN (implicit)",
+    "SELECT sites.id AS sites_id, sites.name AS sites_name \nFROM sites \nWHERE sites.id = %(pk_1)s::INTEGER",
+    "UPDATE sites SET name=%(name)s::VARCHAR WHERE sites.id = %(sites_id)s::INTEGER",
+    "INSERT INTO patients (id, name, status, site_id, profile, raw, version) VALUES (%(id)s::INTEGER, %(name)s::VARCHAR, %(status)s::VARCHAR, %(site_id)s::INTEGER, %(profile)s::JSONB, %(raw)s::JSONB, %(version)s::INTEGER)",
+    "COMMIT"
+   ],
+   "printed": "dirty: ['Site'] | new: ['Patient']"
+  }
+ }
+}

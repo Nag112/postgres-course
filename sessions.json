@@ -1,0 +1,801 @@
+{
+ "horizon": [
+  {
+   "s": "A",
+   "sql": "BEGIN ISOLATION LEVEL REPEATABLE READ",
+   "out": "BEGIN"
+  },
+  {
+   "s": "A",
+   "sql": "SELECT count(*), sum(v) FROM t",
+   "out": "count | sum\n------+----\n1000  | 0\n(1 row)"
+  },
+  {
+   "s": "B",
+   "sql": "UPDATE t SET v = 1",
+   "out": "UPDATE 1000"
+  },
+  {
+   "s": "B",
+   "sql": "VACUUM (VERBOSE) t",
+   "out": "INFO:  vacuuming \"two.public.t\"\nINFO:  finished vacuuming \"two.public.t\": index scans: 0\npages: 0 removed, 9 remain, 9 scanned (100.00% of total)\ntuples: 0 removed, 2000 remain, 1000 are dead but not yet removable\nremovable cutoff: 1099, which was 1 XIDs old when operation ended\nnew relfrozenxid: 1098, which is 1 XIDs ahead of previous value\nfrozen: 0 pages from table (0.00% of total) had 0 tuples frozen\nindex scan not needed: 0 pages from table (0.00% of total) had 0 dead item identifiers removed\navg read rate: 0.000 MB/s, avg write rate: 42.769 MB/s\nbuffer usage: 34 hits, 0 misses, 3 dirtied\nWAL usage: 1 records, 0 full page images, 237 bytes\nsystem usage: CPU: user: 0.00 s, system: 0.00 s, elapsed: 0.00 s\nVACUUM"
+  },
+  {
+   "s": "A",
+   "sql": "SELECT count(*), sum(v) FROM t",
+   "out": "count | sum\n------+----\n1000  | 0\n(1 row)"
+  },
+  {
+   "s": "A",
+   "sql": "COMMIT",
+   "out": "COMMIT"
+  },
+  {
+   "s": "B",
+   "sql": "VACUUM (VERBOSE) t",
+   "out": "INFO:  vacuuming \"two.public.t\"\nINFO:  finished vacuuming \"two.public.t\": index scans: 0\npages: 0 removed, 9 remain, 9 scanned (100.00% of total)\ntuples: 1000 removed, 1000 remain, 0 are dead but not yet removable\nremovable cutoff: 1100, which was 0 XIDs old when operation ended\nnew relfrozenxid: 1099, which is 1 XIDs ahead of previous value\nfrozen: 0 pages from table (0.00% of total) had 0 tuples frozen\nindex scan not needed: 5 pages from table (55.56% of total) had 1000 dead item identifiers removed\navg read rate: 0.000 MB/s, avg write rate: 41.118 MB/s\nbuffer usage: 33 hits, 0 misses, 1 dirtied\nWAL usage: 20 records, 1 full page images, 13480 bytes\nsystem usage: CPU: user: 0.00 s, system: 0.00 s, elapsed: 0.00 s\nVACUUM"
+  }
+ ],
+ "nonrepeatable": [
+  {
+   "s": "A",
+   "sql": "BEGIN",
+   "out": "BEGIN"
+  },
+  {
+   "s": "A",
+   "sql": "SELECT balance FROM acct WHERE id = 1",
+   "out": "balance\n-------\n100\n(1 row)"
+  },
+  {
+   "s": "B",
+   "sql": "UPDATE acct SET balance = 50 WHERE id = 1",
+   "out": "UPDATE 1"
+  },
+  {
+   "s": "A",
+   "sql": "SELECT balance FROM acct WHERE id = 1",
+   "out": "balance\n-------\n50\n(1 row)"
+  },
+  {
+   "s": "A",
+   "sql": "COMMIT",
+   "out": "COMMIT"
+  },
+  {
+   "s": "A",
+   "sql": "BEGIN ISOLATION LEVEL REPEATABLE READ",
+   "out": "BEGIN"
+  },
+  {
+   "s": "A",
+   "sql": "SELECT balance FROM acct WHERE id = 1",
+   "out": "balance\n-------\n50\n(1 row)"
+  },
+  {
+   "s": "B",
+   "sql": "UPDATE acct SET balance = 25 WHERE id = 1",
+   "out": "UPDATE 1"
+  },
+  {
+   "s": "A",
+   "sql": "SELECT balance FROM acct WHERE id = 1",
+   "out": "balance\n-------\n50\n(1 row)"
+  },
+  {
+   "s": "A",
+   "sql": "COMMIT",
+   "out": "COMMIT"
+  }
+ ],
+ "lostupdate": [
+  {
+   "s": "A",
+   "sql": "BEGIN",
+   "out": "BEGIN"
+  },
+  {
+   "s": "A",
+   "sql": "SELECT balance FROM acct WHERE id = 1",
+   "out": "balance\n-------\n100\n(1 row)"
+  },
+  {
+   "s": "B",
+   "sql": "BEGIN",
+   "out": "BEGIN"
+  },
+  {
+   "s": "B",
+   "sql": "SELECT balance FROM acct WHERE id = 1",
+   "out": "balance\n-------\n100\n(1 row)"
+  },
+  {
+   "s": "A",
+   "sql": "UPDATE acct SET balance = 100 + 10 WHERE id = 1",
+   "out": "UPDATE 1"
+  },
+  {
+   "s": "B",
+   "sql": "UPDATE acct SET balance = 100 + 20 WHERE id = 1",
+   "out": "UPDATE 1",
+   "wait": true,
+   "released_by": 6
+  },
+  {
+   "s": "A",
+   "sql": "COMMIT",
+   "out": "COMMIT"
+  },
+  {
+   "s": "B",
+   "sql": "COMMIT",
+   "out": "COMMIT"
+  },
+  {
+   "s": "A",
+   "sql": "SELECT balance FROM acct WHERE id = 1",
+   "out": "balance\n-------\n120\n(1 row)"
+  }
+ ],
+ "atomic": [
+  {
+   "s": "A",
+   "sql": "BEGIN",
+   "out": "BEGIN"
+  },
+  {
+   "s": "A",
+   "sql": "UPDATE acct SET balance = balance + 10 WHERE id = 1 RETURNING balance",
+   "out": "balance\n-------\n110\n(1 row)"
+  },
+  {
+   "s": "B",
+   "sql": "UPDATE acct SET balance = balance + 20 WHERE id = 1 RETURNING balance",
+   "out": "balance\n-------\n130\n(1 row)",
+   "wait": true,
+   "released_by": 3
+  },
+  {
+   "s": "A",
+   "sql": "COMMIT",
+   "out": "COMMIT"
+  },
+  {
+   "s": "A",
+   "sql": "SELECT balance FROM acct WHERE id = 1",
+   "out": "balance\n-------\n130\n(1 row)"
+  }
+ ],
+ "rr_conflict": [
+  {
+   "s": "A",
+   "sql": "BEGIN ISOLATION LEVEL REPEATABLE READ",
+   "out": "BEGIN"
+  },
+  {
+   "s": "A",
+   "sql": "SELECT balance FROM acct WHERE id = 1",
+   "out": "balance\n-------\n100\n(1 row)"
+  },
+  {
+   "s": "B",
+   "sql": "UPDATE acct SET balance = balance + 20 WHERE id = 1",
+   "out": "UPDATE 1"
+  },
+  {
+   "s": "A",
+   "sql": "UPDATE acct SET balance = balance + 10 WHERE id = 1",
+   "out": "ERROR:  could not serialize access due to concurrent update"
+  },
+  {
+   "s": "A",
+   "sql": "ROLLBACK",
+   "out": "ROLLBACK"
+  }
+ ],
+ "writeskew_rr": [
+  {
+   "s": "A",
+   "sql": "BEGIN ISOLATION LEVEL REPEATABLE READ",
+   "out": "BEGIN"
+  },
+  {
+   "s": "B",
+   "sql": "BEGIN ISOLATION LEVEL REPEATABLE READ",
+   "out": "BEGIN"
+  },
+  {
+   "s": "A",
+   "sql": "SELECT count(*) FROM oncall WHERE on_call",
+   "out": "count\n-----\n2\n(1 row)"
+  },
+  {
+   "s": "B",
+   "sql": "SELECT count(*) FROM oncall WHERE on_call",
+   "out": "count\n-----\n2\n(1 row)"
+  },
+  {
+   "s": "A",
+   "sql": "UPDATE oncall SET on_call = false WHERE doctor = 'alice'",
+   "out": "UPDATE 1"
+  },
+  {
+   "s": "B",
+   "sql": "UPDATE oncall SET on_call = false WHERE doctor = 'bob'",
+   "out": "UPDATE 1"
+  },
+  {
+   "s": "A",
+   "sql": "COMMIT",
+   "out": "COMMIT"
+  },
+  {
+   "s": "B",
+   "sql": "COMMIT",
+   "out": "COMMIT"
+  },
+  {
+   "s": "A",
+   "sql": "SELECT * FROM oncall",
+   "out": "doctor | on_call\n-------+--------\nalice  | f\nbob    | f\n(2 rows)"
+  }
+ ],
+ "writeskew_ser": [
+  {
+   "s": "A",
+   "sql": "BEGIN ISOLATION LEVEL SERIALIZABLE",
+   "out": "BEGIN"
+  },
+  {
+   "s": "B",
+   "sql": "BEGIN ISOLATION LEVEL SERIALIZABLE",
+   "out": "BEGIN"
+  },
+  {
+   "s": "A",
+   "sql": "SELECT count(*) FROM oncall WHERE on_call",
+   "out": "count\n-----\n2\n(1 row)"
+  },
+  {
+   "s": "B",
+   "sql": "SELECT count(*) FROM oncall WHERE on_call",
+   "out": "count\n-----\n2\n(1 row)"
+  },
+  {
+   "s": "A",
+   "sql": "UPDATE oncall SET on_call = false WHERE doctor = 'alice'",
+   "out": "UPDATE 1"
+  },
+  {
+   "s": "B",
+   "sql": "UPDATE oncall SET on_call = false WHERE doctor = 'bob'",
+   "out": "UPDATE 1"
+  },
+  {
+   "s": "A",
+   "sql": "COMMIT",
+   "out": "COMMIT"
+  },
+  {
+   "s": "B",
+   "sql": "COMMIT",
+   "out": "ERROR:  could not serialize access due to read/write dependencies among transactions\nDETAIL:  Reason code: Canceled on identification as a pivot, during commit attempt."
+  },
+  {
+   "s": "A",
+   "sql": "SELECT * FROM oncall",
+   "out": "doctor | on_call\n-------+--------\nbob    | t\nalice  | f\n(2 rows)"
+  }
+ ],
+ "forupdate": [
+  {
+   "s": "A",
+   "sql": "BEGIN",
+   "out": "BEGIN"
+  },
+  {
+   "s": "A",
+   "sql": "SELECT * FROM acct WHERE id = 1 FOR UPDATE",
+   "out": "id | balance | version\n---+---------+--------\n1  | 100     | 1\n(1 row)"
+  },
+  {
+   "s": "B",
+   "sql": "SELECT * FROM acct WHERE id = 1",
+   "out": "id | balance | version\n---+---------+--------\n1  | 100     | 1\n(1 row)"
+  },
+  {
+   "s": "B",
+   "sql": "SELECT * FROM acct WHERE id = 1 FOR UPDATE NOWAIT",
+   "out": "ERROR:  could not obtain lock on row in relation \"acct\""
+  },
+  {
+   "s": "B",
+   "sql": "SELECT * FROM acct WHERE id = 1 FOR UPDATE",
+   "out": "id | balance | version\n---+---------+--------\n1  | 70      | 1\n(1 row)",
+   "wait": true,
+   "released_by": 6
+  },
+  {
+   "s": "A",
+   "sql": "UPDATE acct SET balance = balance - 30 WHERE id = 1",
+   "out": "UPDATE 1"
+  },
+  {
+   "s": "A",
+   "sql": "COMMIT",
+   "out": "COMMIT"
+  }
+ ],
+ "skiplocked": [
+  {
+   "s": "A",
+   "sql": "BEGIN",
+   "out": "BEGIN"
+  },
+  {
+   "s": "A",
+   "sql": "SELECT id FROM jobs WHERE status = 'queued' ORDER BY id LIMIT 2 FOR UPDATE SKIP LOCKED",
+   "out": "id\n--\n1\n2\n(2 rows)"
+  },
+  {
+   "s": "B",
+   "sql": "BEGIN",
+   "out": "BEGIN"
+  },
+  {
+   "s": "B",
+   "sql": "SELECT id FROM jobs WHERE status = 'queued' ORDER BY id LIMIT 2 FOR UPDATE SKIP LOCKED",
+   "out": "id\n--\n3\n4\n(2 rows)"
+  },
+  {
+   "s": "A",
+   "sql": "UPDATE jobs SET status = 'done' WHERE id IN (1, 2)",
+   "out": "UPDATE 2"
+  },
+  {
+   "s": "A",
+   "sql": "COMMIT",
+   "out": "COMMIT"
+  },
+  {
+   "s": "B",
+   "sql": "UPDATE jobs SET status = 'done' WHERE id IN (3, 4)",
+   "out": "UPDATE 2"
+  },
+  {
+   "s": "B",
+   "sql": "COMMIT",
+   "out": "COMMIT"
+  }
+ ],
+ "deadlock": [
+  {
+   "s": "A",
+   "sql": "BEGIN",
+   "out": "BEGIN"
+  },
+  {
+   "s": "A",
+   "sql": "UPDATE acct SET balance = balance - 10 WHERE id = 1",
+   "out": "UPDATE 1"
+  },
+  {
+   "s": "B",
+   "sql": "BEGIN",
+   "out": "BEGIN"
+  },
+  {
+   "s": "B",
+   "sql": "UPDATE acct SET balance = balance - 10 WHERE id = 2",
+   "out": "UPDATE 1"
+  },
+  {
+   "s": "A",
+   "sql": "UPDATE acct SET balance = balance + 10 WHERE id = 2",
+   "out": "UPDATE 1",
+   "wait": true,
+   "released_by": 5
+  },
+  {
+   "s": "B",
+   "sql": "UPDATE acct SET balance = balance + 10 WHERE id = 1",
+   "out": "ERROR:  deadlock detected\nDETAIL:  Process 19736 waits for ShareLock on transaction 1143; blocked by process 19735.\nProcess 19735 waits for ShareLock on transaction 1144; blocked by process 19736."
+  },
+  {
+   "s": "A",
+   "sql": "COMMIT",
+   "out": "COMMIT"
+  },
+  {
+   "s": "B",
+   "sql": "ROLLBACK",
+   "out": "ROLLBACK"
+  }
+ ],
+ "lockqueue": [
+  {
+   "s": "A",
+   "sql": "BEGIN",
+   "out": "BEGIN"
+  },
+  {
+   "s": "A",
+   "sql": "SELECT count(*) FROM acct",
+   "out": "count\n-----\n2\n(1 row)"
+  },
+  {
+   "s": "B",
+   "sql": "ALTER TABLE acct ADD COLUMN note text",
+   "out": "ALTER TABLE",
+   "wait": true,
+   "released_by": 4
+  },
+  {
+   "s": "A",
+   "sql": "SELECT pid, mode, granted FROM pg_locks WHERE relation = 'acct'::regclass ORDER BY granted DESC",
+   "out": "pid   | mode                | granted\n------+---------------------+--------\n19746 | AccessShareLock     | t\n19747 | AccessExclusiveLock | f\n(2 rows)"
+  },
+  {
+   "s": "A",
+   "sql": "COMMIT",
+   "out": "COMMIT"
+  }
+ ],
+ "optimistic": [
+  {
+   "s": "A",
+   "sql": "SELECT balance, version FROM acct WHERE id = 1",
+   "out": "balance | version\n--------+--------\n100     | 1\n(1 row)"
+  },
+  {
+   "s": "B",
+   "sql": "SELECT balance, version FROM acct WHERE id = 1",
+   "out": "balance | version\n--------+--------\n100     | 1\n(1 row)"
+  },
+  {
+   "s": "A",
+   "sql": "UPDATE acct SET balance = 110, version = version + 1 WHERE id = 1 AND version = 1 RETURNING version",
+   "out": "version\n-------\n2\n(1 row)"
+  },
+  {
+   "s": "B",
+   "sql": "UPDATE acct SET balance = 120, version = version + 1 WHERE id = 1 AND version = 1 RETURNING version",
+   "out": "version\n-------\n(0 rows)"
+  },
+  {
+   "s": "B",
+   "sql": "SELECT balance, version FROM acct WHERE id = 1",
+   "out": "balance | version\n--------+--------\n110     | 2\n(1 row)"
+  }
+ ],
+ "upsert": [
+  {
+   "s": "A",
+   "sql": "BEGIN",
+   "out": "BEGIN"
+  },
+  {
+   "s": "A",
+   "sql": "INSERT INTO patients (ext_id, name) VALUES ('P-1', 'Asha') ON CONFLICT (ext_id) DO UPDATE SET seen = patients.seen + 1 RETURNING *",
+   "out": "ext_id | name | seen\n-------+------+-----\nP-1    | Asha | 1\n(1 row)"
+  },
+  {
+   "s": "B",
+   "sql": "INSERT INTO patients (ext_id, name) VALUES ('P-1', 'Asha') ON CONFLICT (ext_id) DO UPDATE SET seen = patients.seen + 1 RETURNING *",
+   "out": "ext_id | name | seen\n-------+------+-----\nP-1    | Asha | 2\n(1 row)",
+   "wait": true,
+   "released_by": 3
+  },
+  {
+   "s": "A",
+   "sql": "COMMIT",
+   "out": "COMMIT"
+  },
+  {
+   "s": "A",
+   "sql": "SELECT * FROM patients",
+   "out": "ext_id | name | seen\n-------+------+-----\nP-1    | Asha | 2\n(1 row)"
+  }
+ ],
+ "advisory": [
+  {
+   "s": "A",
+   "sql": "SELECT pg_try_advisory_lock(42) AS got_it",
+   "out": "got_it\n------\nt\n(1 row)"
+  },
+  {
+   "s": "B",
+   "sql": "SELECT pg_try_advisory_lock(42) AS got_it",
+   "out": "got_it\n------\nf\n(1 row)"
+  },
+  {
+   "s": "A",
+   "sql": "SELECT pg_advisory_unlock(42)",
+   "out": "pg_advisory_unlock\n------------------\nt\n(1 row)"
+  },
+  {
+   "s": "B",
+   "sql": "SELECT pg_try_advisory_lock(42) AS got_it",
+   "out": "got_it\n------\nt\n(1 row)"
+  },
+  {
+   "s": "B",
+   "sql": "SELECT pg_advisory_unlock(42)",
+   "out": "pg_advisory_unlock\n------------------\nt\n(1 row)"
+  }
+ ],
+ "activity": [
+  {
+   "s": "A",
+   "sql": "BEGIN",
+   "out": "BEGIN"
+  },
+  {
+   "s": "A",
+   "sql": "UPDATE acct SET balance = 0 WHERE id = 1",
+   "out": "UPDATE 1"
+  },
+  {
+   "s": "B",
+   "sql": "UPDATE acct SET balance = 1 WHERE id = 1",
+   "out": "UPDATE 1",
+   "wait": true,
+   "released_by": 4
+  },
+  {
+   "s": "A",
+   "sql": "SELECT application_name, state, wait_event_type, wait_event, pg_blocking_pids(pid) AS blocked_by, left(query, 40) AS query FROM pg_stat_activity WHERE application_name LIKE 'session%' ORDER BY 1",
+   "out": "application_name | state  | wait_event_type | wait_event    | blocked_by | query\n-----------------+--------+-----------------+---------------+------------+-----------------------------------------\nsession A        | active | NULL            | NULL          | []         | SELECT application_name, state, wait_eve\nsession B        | active | Lock            | transactionid | [19778]    | UPDATE acct SET balance = 1 WHERE id = 1\n(2 rows)"
+  },
+  {
+   "s": "A",
+   "sql": "COMMIT",
+   "out": "COMMIT"
+  }
+ ],
+ "phantom": [
+  {
+   "s": "A",
+   "sql": "BEGIN",
+   "out": "BEGIN"
+  },
+  {
+   "s": "A",
+   "sql": "SELECT count(*) FROM acct WHERE balance >= 100",
+   "out": "count\n-----\n2\n(1 row)"
+  },
+  {
+   "s": "B",
+   "sql": "INSERT INTO acct (id, balance) VALUES (3, 500)",
+   "out": "INSERT 0 1"
+  },
+  {
+   "s": "A",
+   "sql": "SELECT count(*) FROM acct WHERE balance >= 100",
+   "out": "count\n-----\n3\n(1 row)"
+  },
+  {
+   "s": "A",
+   "sql": "COMMIT",
+   "out": "COMMIT"
+  },
+  {
+   "s": "A",
+   "sql": "BEGIN ISOLATION LEVEL REPEATABLE READ",
+   "out": "BEGIN"
+  },
+  {
+   "s": "A",
+   "sql": "SELECT count(*) FROM acct WHERE balance >= 100",
+   "out": "count\n-----\n3\n(1 row)"
+  },
+  {
+   "s": "B",
+   "sql": "INSERT INTO acct (id, balance) VALUES (4, 500)",
+   "out": "INSERT 0 1"
+  },
+  {
+   "s": "A",
+   "sql": "SELECT count(*) FROM acct WHERE balance >= 100",
+   "out": "count\n-----\n3\n(1 row)"
+  },
+  {
+   "s": "A",
+   "sql": "COMMIT",
+   "out": "COMMIT"
+  }
+ ],
+ "recheck": [
+  {
+   "s": "A",
+   "sql": "BEGIN",
+   "out": "BEGIN"
+  },
+  {
+   "s": "A",
+   "sql": "UPDATE acct SET balance = 50 WHERE id = 1",
+   "out": "UPDATE 1"
+  },
+  {
+   "s": "B",
+   "sql": "UPDATE acct SET balance = balance + 1 WHERE balance >= 100 RETURNING id, balance",
+   "out": "id | balance\n---+--------\n2  | 101\n(1 row)",
+   "wait": true,
+   "released_by": 3
+  },
+  {
+   "s": "A",
+   "sql": "COMMIT",
+   "out": "COMMIT"
+  },
+  {
+   "s": "A",
+   "sql": "SELECT id, balance FROM acct ORDER BY id",
+   "out": "id | balance\n---+--------\n1  | 50\n2  | 101\n(2 rows)"
+  }
+ ],
+ "fk_keyshare": [
+  {
+   "s": "A",
+   "sql": "BEGIN",
+   "out": "BEGIN"
+  },
+  {
+   "s": "A",
+   "sql": "UPDATE pats SET name = 'Asha R' WHERE id = 1",
+   "out": "UPDATE 1"
+  },
+  {
+   "s": "B",
+   "sql": "INSERT INTO visits VALUES (10, 1)",
+   "out": "INSERT 0 1"
+  },
+  {
+   "s": "B",
+   "sql": "SELECT * FROM pats WHERE id = 1 FOR UPDATE NOWAIT",
+   "out": "ERROR:  could not obtain lock on row in relation \"pats\""
+  },
+  {
+   "s": "A",
+   "sql": "COMMIT",
+   "out": "COMMIT"
+  }
+ ],
+ "timeouts": [
+  {
+   "s": "A",
+   "sql": "BEGIN",
+   "out": "BEGIN"
+  },
+  {
+   "s": "A",
+   "sql": "UPDATE acct SET balance = 0 WHERE id = 1",
+   "out": "UPDATE 1"
+  },
+  {
+   "s": "B",
+   "sql": "SET lock_timeout = '500ms'",
+   "out": "SET"
+  },
+  {
+   "s": "B",
+   "sql": "UPDATE acct SET balance = 1 WHERE id = 1",
+   "out": "ERROR:  canceling statement due to lock timeout"
+  },
+  {
+   "s": "B",
+   "sql": "SET statement_timeout = '300ms'",
+   "out": "SET"
+  },
+  {
+   "s": "B",
+   "sql": "SELECT pg_sleep(1)",
+   "out": "ERROR:  canceling statement due to statement timeout"
+  },
+  {
+   "s": "A",
+   "sql": "COMMIT",
+   "out": "COMMIT"
+  }
+ ],
+ "jsonb_lost": [
+  {
+   "s": "A",
+   "sql": "BEGIN",
+   "out": "BEGIN"
+  },
+  {
+   "s": "A",
+   "sql": "SELECT profile FROM prof WHERE id = 1",
+   "out": "profile\n--------------------------\n{\"lang\": \"en\", \"tags\": []}\n(1 row)"
+  },
+  {
+   "s": "B",
+   "sql": "BEGIN",
+   "out": "BEGIN"
+  },
+  {
+   "s": "B",
+   "sql": "SELECT profile FROM prof WHERE id = 1",
+   "out": "profile\n--------------------------\n{\"lang\": \"en\", \"tags\": []}\n(1 row)"
+  },
+  {
+   "s": "A",
+   "sql": "UPDATE prof SET profile = '{\"lang\": \"hi\", \"tags\": []}' WHERE id = 1",
+   "out": "UPDATE 1"
+  },
+  {
+   "s": "B",
+   "sql": "UPDATE prof SET profile = '{\"lang\": \"en\", \"tags\": [\"vip\"]}' WHERE id = 1",
+   "out": "UPDATE 1",
+   "wait": true,
+   "released_by": 6
+  },
+  {
+   "s": "A",
+   "sql": "COMMIT",
+   "out": "COMMIT"
+  },
+  {
+   "s": "B",
+   "sql": "COMMIT",
+   "out": "COMMIT"
+  },
+  {
+   "s": "A",
+   "sql": "SELECT profile FROM prof WHERE id = 1",
+   "out": "profile\n-------------------------------\n{\"lang\": \"en\", \"tags\": [\"vip\"]}\n(1 row)"
+  }
+ ],
+ "jsonb_atomic": [
+  {
+   "s": "A",
+   "sql": "BEGIN",
+   "out": "BEGIN"
+  },
+  {
+   "s": "A",
+   "sql": "UPDATE prof SET profile = jsonb_set(profile, '{lang}', '\"hi\"') WHERE id = 1",
+   "out": "UPDATE 1"
+  },
+  {
+   "s": "B",
+   "sql": "UPDATE prof SET profile = jsonb_set(profile, '{tags}', (profile -> 'tags') || '\"vip\"') WHERE id = 1",
+   "out": "UPDATE 1",
+   "wait": true,
+   "released_by": 3
+  },
+  {
+   "s": "A",
+   "sql": "COMMIT",
+   "out": "COMMIT"
+  },
+  {
+   "s": "A",
+   "sql": "SELECT profile FROM prof WHERE id = 1",
+   "out": "profile\n-------------------------------\n{\"lang\": \"hi\", \"tags\": [\"vip\"]}\n(1 row)"
+  }
+ ],
+ "idle_in_tx": [
+  {
+   "s": "A",
+   "sql": "BEGIN ISOLATION LEVEL REPEATABLE READ",
+   "out": "BEGIN"
+  },
+  {
+   "s": "A",
+   "sql": "SELECT * FROM acct WHERE id = 1",
+   "out": "id | balance | version\n---+---------+--------\n1  | 100     | 1\n(1 row)"
+  },
+  {
+   "s": "B",
+   "sql": "SELECT application_name, state, now() - xact_start > interval '0' AS open_tx, backend_xmin FROM pg_stat_activity WHERE application_name LIKE 'session%' ORDER BY 1",
+   "out": "application_name | state               | open_tx | backend_xmin\n-----------------+---------------------+---------+-------------\nsession A        | idle in transaction | t       | 1204\nsession B        | active              | f       | 1204\n(2 rows)"
+  },
+  {
+   "s": "A",
+   "sql": "COMMIT",
+   "out": "COMMIT"
+  }
+ ]
+}
